@@ -30,11 +30,28 @@ from types import MappingProxyType
 #   `nix flake prefetch`; the module digest from `git show
 #   <rev>:libs/repro_cli_support/src/repro_cli_support.nim | sha256sum`,
 #   2026-11-26.
+# - e6c41d0ab7b5f85cb41059064320c787bc14ca6c, v0.2.38: reviewed 2026-11-29 by
+#   the ct-review agent (an automated agent review, not a human one), which
+#   read `git diff 37a109c4 e6c41d0a` of the module: the managed hook-body
+#   generator and the hook contract are unchanged; the hook-time changes are
+#   the pre-commit re-pin keeping a non-advancing sibling pin with a notice
+#   instead of refusing, the pre-push record-store guard warning on (not
+#   refusing for) a disagreement between destination refs while still
+#   refusing any change to a published record, a pre-push refusal of a
+#   tracked develop overlay lock, and the post-commit cache-push trace
+#   shape. The new git invocations quote every argument and pass
+#   `--end-of-options`. narHash from the pin, recomputed with `nix flake
+#   prefetch`; the module digest recomputed from `git show
+#   <rev>:libs/repro_cli_support/src/repro_cli_support.nim | sha256sum`.
 PINS_INPUT = 'metacraft-github-actions'
 REVIEWED = MappingProxyType({
     '37a109c4e1cf650e6eb79b11d9fadf6e49e64614': MappingProxyType({
         'narHash': 'sha256-yX3J1U8U9zeexAQUSUhl/Dn3kFlMZAXyFZPsnVKXztg=',
         'source_sha': 'f2eff59eb4474a600f72a8658e99fe03e7584a88ce5d35918eabe933822fd058',
+    }),
+    'e6c41d0ab7b5f85cb41059064320c787bc14ca6c': MappingProxyType({
+        'narHash': 'sha256-kHDYDw8mfx+UbbAxLzXBsWwL+9ZIsOgvuU8UIFoEwTA=',
+        'source_sha': 'cb2f5e2faf23a18c4e24faef5f8e7b38f0e9e63e5dd816d97041829aed13d42d',
     }),
 })
 HOOKS = ('pre-commit', 'pre-push', 'post-commit', 'post-checkout', 'post-merge')
