@@ -40,12 +40,31 @@ REVIEWED = MappingProxyType({
 HOOKS = ('pre-commit', 'pre-push', 'post-commit', 'post-checkout', 'post-merge')
 
 
-def principal(path: Path) -> dict:
+NIX_STORE = Path('/nix/store')
+
+
+def trusted_owner(resolved: Path, store: Path = NIX_STORE) -> int:
+    """The uid a principal at `resolved` must be owned by.
+
+    Outside the Nix store that is root. Inside it, it is the owner of the store
+    directory itself: root on a multi-user (daemon) install, but the installing
+    user on a single-user one, where every store path is that user's (a CI
+    runner on a single-user install refused the selected repro for this, run
+    46191267519). Either way it is the one account that can write the store,
+    so a store path owned by anyone else is still refused; only uid 0 being
+    the store's owner is not assumed.
+    """
+    if resolved.is_relative_to(store):
+        return store.stat().st_uid
+    return 0
+
+
+def principal(path: Path, store: Path = NIX_STORE) -> dict:
     path = path.absolute()
     resolved = path.resolve(strict=True)
     meta = resolved.stat()
-    if not stat.S_ISREG(meta.st_mode) or meta.st_uid != 0 or meta.st_mode & 0o222:
-        raise RuntimeError('factory principal is not an immutable root-owned file: ' + str(path))
+    if not stat.S_ISREG(meta.st_mode) or meta.st_uid != trusted_owner(resolved, store) or meta.st_mode & 0o222:
+        raise RuntimeError('factory principal is not an immutable file owned by its store (or root): ' + str(path))
     return {'path': str(path), 'resolved': str(resolved),
             'mode': stat.S_IMODE(meta.st_mode), 'sha256': hashlib.sha256(resolved.read_bytes()).hexdigest(),
             'link': os.readlink(path) if path.is_symlink() else None}
