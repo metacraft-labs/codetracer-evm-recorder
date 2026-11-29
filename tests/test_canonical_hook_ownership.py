@@ -8,20 +8,20 @@ The workspace cases start from the ten managed bodies a previously selected
 package actually wrote, kept byte for byte under
 tests/fixtures/legacy-managed-hooks-<revision>/: reprobuild 76659f,
 reprobuild v0.2.20 (a650b20), v0.2.23 (9dbf4e7), v0.2.24 (7c670d2),
-v0.2.26 (b9cf09b) and v0.2.35 (2e0c670). They are captured output, not a mock: none of these
+v0.2.26 (b9cf09b), v0.2.35 (2e0c670) and v0.2.36 (37a109c). They are captured output, not a mock: none of these
 packages is part of the declared shell, and each fixture must hash to its
 role's entry in that revision's set in the installer's
 LEGACY_MANAGED_BODY_SETS before it is used, so a drifted fixture fails the
 test instead of being admitted. The v0.2.20,
-v0.2.23, v0.2.24, v0.2.26 and v0.2.35 fixtures are the factory bodies (refusal-record
+v0.2.23, v0.2.24, v0.2.26, v0.2.35 and v0.2.36 fixtures are the factory bodies (refusal-record
 directory `''`); the workspace cases bake into them the value the real
 current engine wrote for the same checkout, as an ensure run of that release
 there would have.
 
-The selected package (the organisation pin, v0.2.36) carries reprobuild
+The selected package (the organisation pin, v0.2.38) carries reprobuild
 4c49e746a6, so a plain `repro hooks ensure --vcs` refuses the bodies of every
 older release whose contract differs (`refused-foreign-contract`; v0.2.35
-shares v0.2.36's contract). The migration cases therefore prove that the
+and v0.2.36 share v0.2.38's contract). The migration cases therefore prove that the
 installer re-anchors deliberately, and only bodies of a known older set:
 `test_plain_ensure_refuses_legacy_bodies` holds the refusal itself, against
 the real engine, so the migrations cannot pass by the engine having stopped
@@ -48,6 +48,7 @@ LEGACY_FIXTURES = {
     "7c670d248b936188f8aad689f32bb7e64522c5ac": ROOT / "tests/fixtures/legacy-managed-hooks-7c670d2",
     "b9cf09b07e2c780f314c4244e4c8df7988fc2e78": ROOT / "tests/fixtures/legacy-managed-hooks-b9cf09b",
     "2e0c670b3a9f35e24d33a6235cc98de6d76ec3dd": ROOT / "tests/fixtures/legacy-managed-hooks-2e0c670",
+    "37a109c4e1cf650e6eb79b11d9fadf6e49e64614": ROOT / "tests/fixtures/legacy-managed-hooks-37a109c",
 }
 # Releases whose bodies carry the machine-local refusal-record line.
 V0220 = "a650b2034947eba87c809b1a7c9169f489aebd24"
