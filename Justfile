@@ -19,6 +19,7 @@ test: build-decoder
   python3 -B -m unittest tests/test_derivation_show_schemas.py
   python3 -B -m unittest tests/test_ci_provision_git.py
   python3 -B -m unittest tests/test_hook_factory_principal.py
+  python3 -B -m unittest tests/test_installer_never_re_anchors.py
 
 t: test
 
