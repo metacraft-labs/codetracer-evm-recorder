@@ -43,6 +43,21 @@ from types import MappingProxyType
 #   `--end-of-options`. narHash from the pin, recomputed with `nix flake
 #   prefetch`; the module digest recomputed from `git show
 #   <rev>:libs/repro_cli_support/src/repro_cli_support.nim | sha256sum`.
+# - 89a3b0f57f7a95a832aff040c38c5ef065545d87, v0.2.38: reviewed 2026-11-30 by
+#   the ct-review agent (an automated agent review, not a human one), which
+#   read `git diff e6c41d0a 89a3b0f5` of the module: the managed hook-body
+#   generator and the hook contract are unchanged (the ten bodies differ from
+#   e6c41d0a's only in the installing build's store path). The hook-time
+#   changes are a separate `mainline-advanced` pre-push refusal for a remote
+#   that moved on since the last fetch (still a refusal), develop overrides
+#   of an enclosing workspace honoured only for a lock that belongs to it,
+#   and lock-pinned producer checkouts given the object id `rev-parse`
+#   verified as hex, followed by `--`. `health --fix` now refuses to clone a
+#   sibling outside the workspace. The rest is build-engine work (cargo
+#   fetch edges, isolated rustc edges, memory-cap reporting, test counts).
+#   narHash from the pin, recomputed with `nix flake prefetch`; the module
+#   digest recomputed from `git show
+#   <rev>:libs/repro_cli_support/src/repro_cli_support.nim | sha256sum`.
 PINS_INPUT = 'metacraft-github-actions'
 REVIEWED = MappingProxyType({
     '37a109c4e1cf650e6eb79b11d9fadf6e49e64614': MappingProxyType({
@@ -52,6 +67,10 @@ REVIEWED = MappingProxyType({
     'e6c41d0ab7b5f85cb41059064320c787bc14ca6c': MappingProxyType({
         'narHash': 'sha256-kHDYDw8mfx+UbbAxLzXBsWwL+9ZIsOgvuU8UIFoEwTA=',
         'source_sha': 'cb2f5e2faf23a18c4e24faef5f8e7b38f0e9e63e5dd816d97041829aed13d42d',
+    }),
+    '89a3b0f57f7a95a832aff040c38c5ef065545d87': MappingProxyType({
+        'narHash': 'sha256-y9ejdG8r9rYMTsM69/dVErc6qi9DNa8aNXpZKCnhpv0=',
+        'source_sha': '7469ea2de571ae45422d542d70f05e77fb74d1deb90dbdb7f63febd8e4b73a3a',
     }),
 })
 HOOKS = ('pre-commit', 'pre-push', 'post-commit', 'post-checkout', 'post-merge')
