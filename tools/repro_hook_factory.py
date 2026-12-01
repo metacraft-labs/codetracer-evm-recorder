@@ -58,6 +58,23 @@ from types import MappingProxyType
 #   narHash from the pin, recomputed with `nix flake prefetch`; the module
 #   digest recomputed from `git show
 #   <rev>:libs/repro_cli_support/src/repro_cli_support.nim | sha256sum`.
+# - 44152a6de092454d28de1e37192adced0329362b, v0.2.38: reviewed 2026-12-01 by
+#   the ct-review agent (an automated agent review, not a human one), which
+#   read `git diff 89a3b0f5 44152a6d` of the module (+553/-117) and of the
+#   new companion_locks.nim it imports: the managed hook-body generator and
+#   the hook contract are unchanged (the ten bodies differ from 89a3b0f5's
+#   only in the installing build's store path). The hook-time changes: the
+#   pre-commit lock re-pin and `repro push --sync` also re-pin and stage the
+#   project's other committed solve files (`locks/*.lock`), rewriting only
+#   their sibling `deps` revisions and integrity, and only when the rewrite
+#   reads back as the re-pinned lock; the post-commit cache push records a
+#   failed push in the post-commit trace instead of discarding it. The new
+#   git invocations pass `--` before every path. The rest is build-engine
+#   work (Nix realisation-bound tool identity keys, portable-record
+#   bindings, RunQuota placement, `repro lock refresh --repin` reporting).
+#   narHash from the pin, recomputed with `nix flake prefetch`; the module
+#   digest recomputed from `git show
+#   <rev>:libs/repro_cli_support/src/repro_cli_support.nim | sha256sum`.
 PINS_INPUT = 'metacraft-github-actions'
 REVIEWED = MappingProxyType({
     '37a109c4e1cf650e6eb79b11d9fadf6e49e64614': MappingProxyType({
@@ -71,6 +88,10 @@ REVIEWED = MappingProxyType({
     '89a3b0f57f7a95a832aff040c38c5ef065545d87': MappingProxyType({
         'narHash': 'sha256-y9ejdG8r9rYMTsM69/dVErc6qi9DNa8aNXpZKCnhpv0=',
         'source_sha': '7469ea2de571ae45422d542d70f05e77fb74d1deb90dbdb7f63febd8e4b73a3a',
+    }),
+    '44152a6de092454d28de1e37192adced0329362b': MappingProxyType({
+        'narHash': 'sha256-JJzr7/d6qxJGbHULEqs2EcinCrjpa1dok8Yn+QNhKcc=',
+        'source_sha': '13023f3aa1cd2a0fa6ff200811bb5567e64db29e050215fa9a8984dbfdf0ce0d',
     }),
 })
 HOOKS = ('pre-commit', 'pre-push', 'post-commit', 'post-checkout', 'post-merge')
