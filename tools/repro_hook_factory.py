@@ -75,6 +75,18 @@ from types import MappingProxyType
 #   narHash from the pin, recomputed with `nix flake prefetch`; the module
 #   digest recomputed from `git show
 #   <rev>:libs/repro_cli_support/src/repro_cli_support.nim | sha256sum`.
+# - bfcb795f7272b1c3fb878ebea1da044ce154f722, v0.2.38: reviewed 2026-12-02 by
+#   the ct-review agent (an automated agent review, not a human one), which
+#   read `git diff 44152a6d bfcb795f` of the module (+149/-9) and of
+#   companion_locks.nim (+31): the managed hook-body generator and the hook
+#   contract are unchanged (the ten bodies differ from 44152a6d's only in
+#   the installing build's store path). The changes are in the lock writers:
+#   a sibling that resolves to a directory with no commit or no fetch url is
+#   refused by name before the solve, and `repro lock refresh` / `solve
+#   --write` re-pin the companion solve files when they write the committed
+#   lock. Nothing new runs at hook time. narHash from the pin, recomputed
+#   with `nix flake prefetch`; the module digest recomputed from `git show
+#   <rev>:libs/repro_cli_support/src/repro_cli_support.nim | sha256sum`.
 PINS_INPUT = 'metacraft-github-actions'
 REVIEWED = MappingProxyType({
     '37a109c4e1cf650e6eb79b11d9fadf6e49e64614': MappingProxyType({
@@ -92,6 +104,10 @@ REVIEWED = MappingProxyType({
     '44152a6de092454d28de1e37192adced0329362b': MappingProxyType({
         'narHash': 'sha256-JJzr7/d6qxJGbHULEqs2EcinCrjpa1dok8Yn+QNhKcc=',
         'source_sha': '13023f3aa1cd2a0fa6ff200811bb5567e64db29e050215fa9a8984dbfdf0ce0d',
+    }),
+    'bfcb795f7272b1c3fb878ebea1da044ce154f722': MappingProxyType({
+        'narHash': 'sha256-xdo/5h5mSVvkV3KF7+mmkqlWe2pTrAps8ZkaD2ugvZo=',
+        'source_sha': '5a90a46c99665ffb3e2d4043dcfbbafe24be6f7940c54fb35d49d516edcae038',
     }),
 })
 HOOKS = ('pre-commit', 'pre-push', 'post-commit', 'post-checkout', 'post-merge')
