@@ -17,9 +17,9 @@ import sys
 import tempfile
 import time
 
-PIN = '2e0c670b3a9f35e24d33a6235cc98de6d76ec3dd'
-LOCKED_SOURCE = {'type': 'github', 'owner': 'metacraft-labs', 'repo': 'reprobuild', 'rev': PIN, 'narHash': 'sha256-W1tsGhJc4yukbgou50dFgYq4AqpvN7fCqMGTy+Hwg3w=', 'lastModified': 1795413424}
-SOURCE_SHA = '4c77e5f509c534214f9682159c6c997699c74ee7a0222c1841a649fe22015fdc'
+PIN = '37a109c4e1cf650e6eb79b11d9fadf6e49e64614'
+LOCKED_SOURCE = {'type': 'github', 'owner': 'metacraft-labs', 'repo': 'reprobuild', 'rev': PIN, 'narHash': 'sha256-yX3J1U8U9zeexAQUSUhl/Dn3kFlMZAXyFZPsnVKXztg=', 'lastModified': 1795547479}
+SOURCE_SHA = 'f2eff59eb4474a600f72a8658e99fe03e7584a88ce5d35918eabe933822fd058'
 HOOKS = ('pre-commit', 'pre-push', 'post-commit', 'post-checkout', 'post-merge')
 
 

@@ -4,7 +4,7 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
     flake-utils.url = "github:numtide/flake-utils";
-    reprobuild.url = "github:metacraft-labs/reprobuild/2e0c670b3a9f35e24d33a6235cc98de6d76ec3dd";
+    reprobuild.url = "github:metacraft-labs/reprobuild/37a109c4e1cf650e6eb79b11d9fadf6e49e64614";
   };
 
   outputs =
