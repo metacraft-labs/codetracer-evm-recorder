@@ -590,5 +590,22 @@ class CommonHooksOwnership(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "more than once"):
             INSTALLER.split_refusal_record_dir(b"REPRO_REFUSAL_RECORD_DIR=''\nREPRO_REFUSAL_RECORD_DIR=''\n")
 
+    def test_installer_child_drops_leaked_launcher_path(self) -> None:
+        # A reprobuild launcher's self-reference leaked from the shell must not
+        # reach the selected engine; unrelated variables, including other
+        # REPRO_* settings, pass through unchanged.
+        inherited = {
+            "PATH": "/declared/bin",
+            "REPRO_PUBLIC_CLI_PATH": "/other/reprobuild/bin/repro",
+            "REPROBUILD_REPRO": "/selected/bin/repro",
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "http.extraHeader",
+            "GIT_CONFIG_VALUE_0": "secret",
+        }
+        isolated = INSTALLER.local_installer_child_environment(inherited)
+        self.assertNotIn("REPRO_PUBLIC_CLI_PATH", isolated)
+        self.assertEqual(isolated, {"PATH": "/declared/bin", "REPROBUILD_REPRO": "/selected/bin/repro"})
+        self.assertNotEqual(isolated, inherited, "the installer would not re-launch itself without the leaked path")
+
 if __name__ == "__main__":
     unittest.main()
