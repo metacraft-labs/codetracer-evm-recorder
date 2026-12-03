@@ -87,6 +87,22 @@ from types import MappingProxyType
 #   lock. Nothing new runs at hook time. narHash from the pin, recomputed
 #   with `nix flake prefetch`; the module digest recomputed from `git show
 #   <rev>:libs/repro_cli_support/src/repro_cli_support.nim | sha256sum`.
+# - 3e219067023a25db49132c427de19227ef2be12c, v0.2.38: reviewed 2026-12-03 by
+#   the ct-review agent (an automated agent review, not a human one), which
+#   read `git diff bfcb795f 3e219067` of the module (+1063/-296, 14
+#   commits). The hook contract is unchanged. The body generator only
+#   spells the installing build's path with `/` on a Windows host
+#   (82574873e4); POSIX bodies differ from bfcb795f's only in the store
+#   path. At hook time the post-commit report and the pre-push gate now
+#   add `/.repro/` to the root's managed info/exclude block before filing
+#   state there (e6acbcab96), hooks are installed in a repo-set primary's
+#   members (3e21906702), and the pre-push gate names an engine/recipe SDK
+#   mismatch (8ea0625337). The rest is outside the hooks: clone-integrity
+#   checks in health and branch, a shared portable provider compile, a
+#   probe of the PATH C compiler in path mode, per-user RunQuota daemon
+#   recovery, and the HCR wire format. narHash from the pin, recomputed
+#   with `nix flake metadata`; the module digest recomputed from `git show
+#   <rev>:libs/repro_cli_support/src/repro_cli_support.nim | sha256sum`.
 PINS_INPUT = 'metacraft-github-actions'
 REVIEWED = MappingProxyType({
     '37a109c4e1cf650e6eb79b11d9fadf6e49e64614': MappingProxyType({
@@ -108,6 +124,10 @@ REVIEWED = MappingProxyType({
     'bfcb795f7272b1c3fb878ebea1da044ce154f722': MappingProxyType({
         'narHash': 'sha256-xdo/5h5mSVvkV3KF7+mmkqlWe2pTrAps8ZkaD2ugvZo=',
         'source_sha': '5a90a46c99665ffb3e2d4043dcfbbafe24be6f7940c54fb35d49d516edcae038',
+    }),
+    '3e219067023a25db49132c427de19227ef2be12c': MappingProxyType({
+        'narHash': 'sha256-7M6itY9OLSzOgMhjbO1gF4X7Xj9giN8XT8vK+t9Zm3o=',
+        'source_sha': '228dd4817fb4dfaed88f10e30c8e9f99e7247fc2a3cfe415755dca0c8eb7de38',
     }),
 })
 HOOKS = ('pre-commit', 'pre-push', 'post-commit', 'post-checkout', 'post-merge')
