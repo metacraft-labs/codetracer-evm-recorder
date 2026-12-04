@@ -136,10 +136,21 @@ jobs:
           attic-endpoint: ${{ vars.ATTIC_ENDPOINT }}
 
       - name: Assert the pinned engine and helper identity
-        # setup-dev-env reports the engine it installed. It is the pin, not an
-        # override, and a source build (macOS; Linux when the binary cache
-        # misses) is a clean checkout of that commit. A Linux cache hit
-        # installs the pinned commit's Nix package, which has no checkout.
+        # setup-dev-env reports the engine it installed and the route it took.
+        # It is the pin, not an override, and this step verifies the route
+        # exactly:
+        # - source (macOS; Linux when no binary cache serves the pin): a clean
+        #   checkout of the pinned commit in `.reprobuild-src`, with repro and
+        #   the Nix daemon helper from its build/bin.
+        # - cache (Linux): the pinned commit's Nix package
+        #   (`github:metacraft-labs/reprobuild/<pin>#reprobuild`), substituted
+        #   from a binary cache. It has no checkout; repro must come from the
+        #   package that flake evaluates to here, and the helper from its
+        #   libexec/.
+        # - pin-release (Linux, when no cache holds the package) or release
+        #   (a pin that names a published release): an archive that
+        #   setup-reprobuild verified against its SHA256SUMS.
+        # Any other route (a caller-supplied package) fails.
         if: matrix.os != 'windows'
         shell: bash
         env:
@@ -148,18 +159,56 @@ jobs:
           REPRO_INSTALL_SOURCE: ${{ steps.dev-env.outputs.repro-install-source }}
         run: |
           set -euo pipefail
+          fail() { echo "::error::reprobuild identity: $*" >&2; exit 1; }
           echo "repro ${REPRO_COMMIT} (origin ${REPRO_ORIGIN}, ${REPRO_INSTALL_SOURCE})"
-          [[ "${REPRO_COMMIT}" =~ ^[0-9a-f]{40}$ ]]
-          test "${REPRO_ORIGIN}" = pin
-          if [ "${REPRO_INSTALL_SOURCE}" = source ]; then
-            source_root="${GITHUB_WORKSPACE}/${EVM_CI_NAMESPACE}/.reprobuild-src"
-            test "$(git -C "$source_root" rev-parse HEAD)" = "${REPRO_COMMIT}"
-            test -z "$(git -C "$source_root" status --porcelain)"
-            test "$(command -v repro)" = "${source_root}/build/bin/repro"
-            test "${REPROBUILD_NIX_DAEMON_BIN}" = "${source_root}/build/bin/reprobuild-nix-daemon"
-          fi
-          test -x "${REPROBUILD_NIX_DAEMON_BIN}"
-          "${REPROBUILD_NIX_DAEMON_BIN}" --help
+          [[ "${REPRO_COMMIT}" =~ ^[0-9a-f]{40}$ ]] || fail "setup-dev-env reported no full commit (${REPRO_COMMIT})"
+          test "${REPRO_ORIGIN}" = pin || fail "the engine is an ${REPRO_ORIGIN}, not the pin"
+          repro_path="$(command -v repro)" || fail "no repro on PATH"
+          helper="${REPROBUILD_NIX_DAEMON_BIN:?setup-reprobuild exported no REPROBUILD_NIX_DAEMON_BIN}"
+          case "${REPRO_INSTALL_SOURCE}" in
+            source)
+              source_root="${GITHUB_WORKSPACE}/${EVM_CI_NAMESPACE}/.reprobuild-src"
+              echo "route: source build of ${REPRO_COMMIT} in ${source_root}"
+              test "$(git -C "$source_root" rev-parse HEAD)" = "${REPRO_COMMIT}" \
+                || fail "${source_root} is not at ${REPRO_COMMIT}"
+              test -z "$(git -C "$source_root" status --porcelain)" \
+                || fail "${source_root} has local changes"
+              test "$repro_path" = "${source_root}/build/bin/repro" \
+                || fail "repro resolves to ${repro_path}, not the source build ${source_root}/build/bin/repro"
+              test "$helper" = "${source_root}/build/bin/reprobuild-nix-daemon" \
+                || fail "REPROBUILD_NIX_DAEMON_BIN is ${helper}, not the source build's helper"
+              ;;
+            cache)
+              test "$RUNNER_OS" = Linux || fail "the cache route exists only on Linux (this is ${RUNNER_OS})"
+              pkg="$(nix --extra-experimental-features 'nix-command flakes' eval --raw --no-update-lock-file \
+                "github:metacraft-labs/reprobuild/${REPRO_COMMIT}#reprobuild.outPath")" \
+                || fail "could not evaluate the package of ${REPRO_COMMIT}"
+              echo "route: Nix package ${pkg} of ${REPRO_COMMIT}"
+              nix --extra-experimental-features nix-command path-info -- "$pkg" >/dev/null \
+                || fail "${pkg} is not a valid store path here"
+              # The package's bin/ is on PATH as a store path, which contains no
+              # symlinks, so `command -v` names it literally; compare the
+              # resolved paths as well so a symlinked PATH entry elsewhere that
+              # points into the package is still recognised as the package.
+              { test "$repro_path" = "${pkg}/bin/repro" \
+                || test "$(realpath -- "$repro_path")" = "$(realpath -- "${pkg}/bin/repro")"; } \
+                || fail "repro resolves to ${repro_path}, not ${pkg}/bin/repro"
+              { test "$helper" = "${pkg}/libexec/reprobuild-nix-daemon" \
+                || test "$(realpath -- "$helper")" = "$(realpath -- "${pkg}/libexec/reprobuild-nix-daemon")"; } \
+                || fail "REPROBUILD_NIX_DAEMON_BIN is ${helper}, not ${pkg}/libexec/reprobuild-nix-daemon"
+              ;;
+            pin-release|release)
+              # A bundle or release archive setup-reprobuild already verified
+              # against its SHA256SUMS; there is no checkout or flake output
+              # to compare it with here.
+              echo "route: ${REPRO_INSTALL_SOURCE} archive of ${REPRO_COMMIT} at ${repro_path}"
+              ;;
+            *)
+              fail "unexpected install route '${REPRO_INSTALL_SOURCE}' for the pin"
+              ;;
+          esac
+          test -x "$helper" || fail "${helper} is not executable"
+          "$helper" --help
           repro --version
 
       - name: Bind declared Windows POSIX tool companions

@@ -621,7 +621,7 @@ def superseded_managed_roles(hooks: Path, prek: str) -> list[str]:
     Since reprobuild 4c49e746a6 a plain `repro hooks ensure --vcs` leaves a
     body whose contract token it does not generate untouched and exits
     non-zero (`refused-foreign-contract`); `--re-anchor` is the explicit
-    override (reprobuild-pm spec/CLI/hooks.md, "Re-anchoring is explicit").
+    override.
     The refusal exists because an unattended ensure cannot tell an older
     writer from a newer one. This installer can, for exactly these bodies, so
     it re-anchors them deliberately and only them: an unknown body is refused
@@ -909,11 +909,25 @@ def install_main() -> None:
     BOUNDARY.guard()
     print("Canonical pinned commit and push hooks installed with preserved managed dispatchers")
 
+# Variables that describe another program's process, never this installer's.
+# GitHub's authenticated checkout supplies the command-config headers: they
+# belong to the parent's network operations, not to this local installer.
+#
+# REPRO_PUBLIC_CLI_PATH is how a reprobuild launcher tells the engine it
+# execs which public `repro` it was started as. Newer reprobuild images export
+# it while they source this repository's flake shell hook, so it leaks into
+# the shell and from there into the selected `repro` this installer runs. That
+# engine then believes it was installed by the other build: it writes the
+# other build's path into the managed bodies it generates as references, and
+# refuses the checkout's own hooks as an "unknown or modified managed hook
+# template". The selected `repro` must describe itself, so the variable is
+# dropped here. The leak is a reprobuild defect, to be fixed there; this only
+# keeps it from reaching the selected engine.
+CHILD_ENVIRONMENT_EXCLUDED = ("GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "REPRO_PUBLIC_CLI_PATH")
+
 def local_installer_child_environment(env: dict[str, str]) -> dict[str, str]:
-    # GitHub's authenticated checkout supplies command-config headers. They
-    # belong to the parent network operations, not this local installer.
     return {key: value for key, value in env.items()
-            if key not in ("GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS")
+            if key not in CHILD_ENVIRONMENT_EXCLUDED
             and not key.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))}
 
 def main() -> None:
@@ -921,7 +935,8 @@ def main() -> None:
     isolated = local_installer_child_environment(inherited)
     if isolated != inherited:
         # Launch the same actual source/interpreter in a child with only the
-        # command-config family removed. Parent auth/environment is unchanged.
+        # command-config family and the leaked launcher path removed. Parent
+        # auth/environment is unchanged.
         # The child runs every existing admission/config/descriptor guard.
         native_install_to_terminal([sys.executable, str(Path(__file__).resolve()),
                                     *sys.argv[1:]], Path.cwd(), isolated)

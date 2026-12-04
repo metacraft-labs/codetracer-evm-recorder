@@ -146,32 +146,34 @@ package codetracer_evm_recorder:
 
     # The trace-format siblings, consumed as SOURCE: the cargo edges below
     # read `../codetracer-trace-format` (`traceRoot`) and the Nim FFI under
-    # `../codetracer-trace-format-nim` (`nimRoot`). `uses:` is the one place
-    # a dependency is declared, so these two lines are what make
+    # `../codetracer-trace-format-nim` (`nimRoot`), and the ct-print edge
+    # compiles from nim-stew and nim-results, the trace-format Nim package's
+    # nimble `requires` (`nimDependencyRoots` below). `uses:` is the one place
+    # a dependency is declared, so these lines are what make
     # `repro lock refresh` pin them in repro.lock, and CI clones every
-    # sibling from that lock: .github/sibling-repos names both, and
+    # sibling from that lock: .github/sibling-repos names them, and
     # tools/prepare-ci-trace-nim-peer.py reads the trace-format-nim entry.
     "codetracer-trace-format >=0"
     "codetracer-trace-format-nim >=0"
+    "nim-stew"
+    "nim-results"
 
-    # Not here: `codetracer` and `codetracer-vscode-extension`, the siblings
-    # the wdio-integration job (.github/workflows/cross-repo-tests.yml)
-    # clones to run the VS Code extension's Solidity tests against this
-    # recorder. No edge of this recipe reads them. A `uses:` entry would pin
-    # them in repro.lock, but it also compiles each one's recipe into this
-    # one's: every `repro exec` and typed CI leg then needs codetracer's
-    # catalog packages, and on a CI runner that builds reprobuild in its
-    # workspace the provider compile exceeded the Nim VM's loop budget
-    # inside codetracer's recipe (CI run 44698767694). The job pins both by
-    # commit in its `siblings:` input instead (reprobuild-pm issue
-    # 2026-11-20-pinning-a-ci-cloned-sibling-through-uses-folds-its-recipe-
-    # into-the-consumers-compile.md asks for a lock-pinned declaration that
-    # is not folded in).
     # `choco pack` / `choco push` in .github/workflows/publish-chocolatey.yml.
     # Windows-guarded because Chocolatey is a Windows package manager with no
     # POSIX build, so an unguarded entry would fail to resolve on Linux/macOS.
     when defined(windows):
       "chocolatey"
+
+  # The siblings the wdio-integration job (.github/workflows/cross-repo-tests.yml)
+  # clones to run the VS Code extension's Solidity tests against this
+  # recorder. No edge of this recipe reads them, so they are not `uses:`
+  # entries: that would compile each one's recipe into this one and record
+  # its whole dependency closure in repro.lock. `pinned:` only records the
+  # commit of each checkout in repro.lock, and the job clones them at those
+  # commits.
+  pinned:
+    "codetracer"
+    "codetracer-vscode-extension"
 
   executable codetracerEvmRecorder:
     name: "codetracer-evm-recorder"
@@ -222,10 +224,6 @@ package codetracer_evm_recorder:
         traceRoot / "codetracer_trace_types", traceRoot / "codetracer_trace_writer_nim",
         traceRoot / "codetracer_trace_reader", traceRoot / "codetracer_ctfs",
         nimRoot / "src", nimRoot / "include"])
-    # The constructor names the decoder compile's C backend and zstd-dev on
-    # its edge itself; this recipe only declares them in uses:.
-    let decoderBuild = buildCtPrint(nimRoot)
-    let decoderBinary = ctPrintPath(nimRoot)
 
     var recorderCompilerEnv: seq[(string, string)] = @[]
     when defined(macosx):
@@ -260,80 +258,112 @@ package codetracer_evm_recorder:
       extraOutputs = @["target/release/codetracer-evm-recorder" & binarySuffix])
     discard collect("release", @[recorderReleaseBuild])
 
-
-
-    # ---- Test-binary build + run edges (the `test` collection) -------
-    #
-    # Two-stage shape per Repo-Requirements.md §2.8: `cargo.test(noRun =
-    # true)` builds every cargo test binary into
-    # `target/debug/deps/<crate>-<hash>` (the engine tracks the deps
-    # directory as the build edge's effect set because the hashed
-    # filename floats with input content); `cargo.test(noRun = false)`
-    # then runs the binaries in one cargo invocation. The execute edge
-    # depends on the build edge so the engine only re-runs tests when
-    # an input changed since the last successful execution.
-    #
-    # Per-test execute edges fall out automatically once the
-    # ct-test-runner cargo adapter lands per
-    # reprobuild-specs/Test-Edges-And-Parallel-Runner.milestones.org
-    # §M4 — the whole-binary edge becomes a fan-out point without
-    # changing this recipe.
-
-    let testsBuild = cargo.test(
-      extraEnv = recorderCompilerEnv,
-      noRun = true,
-      after = @[decoderBuild],
-      actionId = "codetracer-evm-recorder.cargo-test-build",
-      extraInputs = @[
-        "Cargo.toml",
-        "src", "tests", "test-programs", "contracts", decoderBinary
-      ] & traceInputs & completeTestSourceInputs,
-      extraOutputs = @["target/debug/deps"])
-
-    let testsRun = cargo.test(
-      extraEnv = recorderCompilerEnv,
-      actionId = "codetracer-evm-recorder.cargo-test-run",
-      after = @[testsBuild.action, decoderBuild],
-      extraInputs = @[
-        "Cargo.toml",
-        "src", "tests", "test-programs", "contracts",
-        "target/debug/deps", decoderBinary
-      ] & traceInputs & completeTestSourceInputs)
-
-    # ---- CLI-convention verification edge -----------------------------
-    #
-    # ``just test`` runs ``bash
-    # tests/verify-cli-convention-no-silent-skip.sh`` after ``cargo
-    # test``. The script asserts the recorder's ``--help`` / ``--version``
-    # surface complies with ``Recorder-CLI-Conventions.md``. It is not a
-    # cargo target, so it is modelled as its own ``sh.shell`` execute
-    # edge rather than dropped — reproducing the repo's full ``just test``
-    # set. The script builds the debug binary and inspects its ``--help``
-    # text, so it is re-run every ``repro test`` pass (matching ``just
-    # test``); ``after`` the cargo test-run edge preserves canonical ordering and guarantees the binary
-    # exists before the script runs.
-    let cliVerify = shell(
-      command = "bash tests/verify-cli-convention-no-silent-skip.sh",
-      actionId = "codetracer-evm-recorder.verify-cli-convention",
-      after = @[testsRun.action],
-      extraInputs = @[
-        "tests/verify-cli-convention-no-silent-skip.sh",
-        "Cargo.toml", "src"
-      ] & traceInputs & completeTestSourceInputs,
-      cacheable = false)
-
-    for action in [recorderBuild, recorderReleaseBuild, testsBuild.action,
-                    testsRun.action, cliVerify]:
-      appendRegisteredActionToolIdentityRefs(action.id,
-        ["cargo", "rustc", "nim", "nimble", "git", "capnp", "zstd"])
-      when defined(linux):
-        appendRegisteredActionToolIdentityRefs(action.id, ["gcc", "pkg-config", "openssl"])
-      elif defined(macosx):
-        appendRegisteredActionToolIdentityRefs(action.id, ["clang", "pkg-config", "openssl"])
+    # The recorder's own toolchain, recorded on every cargo-driven edge and
+    # on the CLI-convention edge below. The C toolchain differs per platform.
+    const recorderPlatformToolRefs =
+      when defined(linux): @["gcc", "pkg-config", "openssl"]
+      elif defined(macosx): @["clang", "pkg-config", "openssl"]
+      else: newSeq[string]()
+    const recorderToolRefs =
+      @["cargo", "rustc", "nim", "nimble", "git", "capnp", "zstd"] & recorderPlatformToolRefs
+    for action in [recorderBuild, recorderReleaseBuild]:
+      appendRegisteredActionToolIdentityRefs(action.id, recorderToolRefs)
     when defined(linux):
-      for action in [recorderBuild, recorderReleaseBuild, testsBuild.action]:
+      for action in [recorderBuild, recorderReleaseBuild]:
         appendRegisteredActionToolIdentityRefs(action.id,
           ["evmZstdDevelopment"])
-    appendRegisteredActionToolIdentityRefs(testsRun.action.id, ["solc", "foundry"])
-    appendRegisteredActionToolIdentityRefs(cliVerify.id, ["sh", "bash", "dirname", "grep"])
-    discard collect("test", @[testsRun.action, cliVerify])
+
+    # Reprobuild runs every `build:` body once more while the provider
+    # starts, with no request and so no project root
+    # (`activeProviderProjectRoot()` is empty). Only a real invocation
+    # registers this package's graph: the startup pass's registrations are
+    # reset before it. The decoder's dependency directories are absolute paths
+    # under the project root, and `buildCtPrint` refuses any other, so in the
+    # startup pass the decoder and the test edges that need it are not
+    # constructed. `providerStartupBodyActive()` says which pass this is; an
+    # empty root during a real invocation is a planning fault, so it is not
+    # tested for.
+    if not providerStartupBodyActive():
+      # The constructor names the decoder compile's C backend and zstd-dev on
+      # its edge itself; this recipe only declares them in uses:.
+      # ct-print imports the trace-format Nim package's nimble `requires`
+      # (`stew`, `results`). They are compiled from the pinned sibling
+      # checkouts named here and from nowhere else: `buildCtPrint` passes
+      # `--noNimblePath` with these directories, and Reprobuild compiles Nim on
+      # a scratch HOME, so the user's `~/.nimble` (which the cargo build's
+      # `build.rs` populates) is never visible to this edge.
+      const nimDependencyRoots = ["../nim-stew", "../nim-results"]
+      var nimDependencyDirs: seq[string] = @[]
+      for dependencyRoot in nimDependencyRoots:
+        nimDependencyDirs.add(normalizedPath(activeProviderProjectRoot() / dependencyRoot))
+      let decoderBuild = buildCtPrint(nimRoot, nimDependencyDirs = nimDependencyDirs)
+      let decoderBinary = ctPrintPath(nimRoot)
+
+      # ---- Test-binary build + run edges (the `test` collection) -------
+      #
+      # Two-stage shape per Repo-Requirements.md §2.8: `cargo.test(noRun =
+      # true)` builds every cargo test binary into
+      # `target/debug/deps/<crate>-<hash>` (the engine tracks the deps
+      # directory as the build edge's effect set because the hashed
+      # filename floats with input content); `cargo.test(noRun = false)`
+      # then runs the binaries in one cargo invocation. The execute edge
+      # depends on the build edge so the engine only re-runs tests when
+      # an input changed since the last successful execution.
+      #
+      # Per-test execute edges fall out automatically once the
+      # ct-test-runner cargo adapter lands per
+      # reprobuild-specs/Test-Edges-And-Parallel-Runner.milestones.org
+      # §M4 — the whole-binary edge becomes a fan-out point without
+      # changing this recipe.
+
+      let testsBuild = cargo.test(
+        extraEnv = recorderCompilerEnv,
+        noRun = true,
+        after = @[decoderBuild],
+        actionId = "codetracer-evm-recorder.cargo-test-build",
+        extraInputs = @[
+          "Cargo.toml",
+          "src", "tests", "test-programs", "contracts", decoderBinary
+        ] & traceInputs & completeTestSourceInputs,
+        extraOutputs = @["target/debug/deps"])
+
+      let testsRun = cargo.test(
+        extraEnv = recorderCompilerEnv,
+        actionId = "codetracer-evm-recorder.cargo-test-run",
+        after = @[testsBuild.action, decoderBuild],
+        extraInputs = @[
+          "Cargo.toml",
+          "src", "tests", "test-programs", "contracts",
+          "target/debug/deps", decoderBinary
+        ] & traceInputs & completeTestSourceInputs)
+
+      # ---- CLI-convention verification edge -----------------------------
+      #
+      # ``just test`` runs ``bash
+      # tests/verify-cli-convention-no-silent-skip.sh`` after ``cargo
+      # test``. The script asserts the recorder's ``--help`` / ``--version``
+      # surface complies with ``Recorder-CLI-Conventions.md``. It is not a
+      # cargo target, so it is modelled as its own ``sh.shell`` execute
+      # edge rather than dropped — reproducing the repo's full ``just test``
+      # set. The script builds the debug binary and inspects its ``--help``
+      # text, so it is re-run every ``repro test`` pass (matching ``just
+      # test``); ``after`` the cargo test-run edge preserves canonical ordering and guarantees the binary
+      # exists before the script runs.
+      let cliVerify = shell(
+        command = "bash tests/verify-cli-convention-no-silent-skip.sh",
+        actionId = "codetracer-evm-recorder.verify-cli-convention",
+        after = @[testsRun.action],
+        extraInputs = @[
+          "tests/verify-cli-convention-no-silent-skip.sh",
+          "Cargo.toml", "src"
+        ] & traceInputs & completeTestSourceInputs,
+        cacheable = false)
+
+      for action in [testsBuild.action, testsRun.action, cliVerify]:
+        appendRegisteredActionToolIdentityRefs(action.id, recorderToolRefs)
+      when defined(linux):
+        appendRegisteredActionToolIdentityRefs(testsBuild.action.id,
+          ["evmZstdDevelopment"])
+      appendRegisteredActionToolIdentityRefs(testsRun.action.id, ["solc", "foundry"])
+      appendRegisteredActionToolIdentityRefs(cliVerify.id, ["sh", "bash", "dirname", "grep"])
+      discard collect("test", @[testsRun.action, cliVerify])
