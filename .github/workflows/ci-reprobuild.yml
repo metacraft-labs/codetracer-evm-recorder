@@ -109,14 +109,16 @@ jobs:
           printf '%s\n' "$git_root/bin" >> "$GITHUB_PATH"
 
       - name: Setup dev env (reprobuild flavor)
-        # setup-dev-env 5b9aecc: the source-built Reprobuild's RunQuota, io-mon
+        # setup-dev-env 186926e: the source-built Reprobuild's RunQuota, io-mon
         # and hook-library siblings default to the revisions that
-        # repro-build-pin's flake.lock records (reprobuild-provision f283d45),
-        # not to their `dev` tips: b9cf09b07 locks RunQuota 98ea3e58, whose
-        # runquota_client/pressure_text and runquota_core/cpu_profile
-        # `runquota@dev` lacks. It keeps c5ca015a's repro-version support,
-        # credential broker and single credential header.
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@5b9aeccf2027f74034229566ee51a59f1287e756
+        # repro-build-pin's flake.lock records, not to their `dev` tips. Since
+        # 67ad508 it also hands later steps the sibling-first sources the
+        # Reprobuild dev shell exports (SHM_QUEUE_SRC and the others). An
+        # engine built from a reprobuild checkout compiles a recipe only
+        # against the revisions that checkout pins for them, so without these
+        # `repro exec` stops at "no acceptable source for SHM_QUEUE_SRC", as
+        # every Unix leg of run 45669679301 did with 5b9aecc.
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@186926e295d5aa74020e547ec9b9062d6ce9f5fb
         env:
           EVM_CI_GITHUB_TOKEN: ${{ matrix.os != 'windows' && steps.ci_token.outputs.token || '' }}
         with:
@@ -124,17 +126,18 @@ jobs:
           sibling-strategy: ${{ matrix.os != 'windows' && 'repro-lock' || 'auto' }}
           consumer-directory: ${{ matrix.os != 'windows' && format('{0}/codetracer-evm-recorder', env.EVM_CI_NAMESPACE) || '.' }}
           workspace-directory: ${{ matrix.os != 'windows' && env.EVM_CI_NAMESPACE || '.' }}
-          # reprobuild v0.2.26 (b9cf09b07) on every leg, the same revision the
+          # reprobuild v0.2.36 (37a109c4e1) on every leg, the same revision the
           # owning flake.nix selects for the dev shell and hook factory. Unix
-          # legs build that commit from source and the step below asserts it;
-          # Windows x64 installs the v0.2.26 release archive, and Windows arm64
+          # legs build that commit from source, or on Linux substitute its Nix
+          # package from the binary cache, and the step below asserts which;
+          # Windows x64 installs the v0.2.36 release archive, and Windows arm64
           # runs that x86_64 archive under emulation. It keeps the v0.2.23 fix
           # for the PATH-provisioned gcc probe that failed on Windows with
           # "Invalid argument", and reads the committed repro.lock schema
           # (reprobuild.solved-graph-lock.v3).
           repro-from-source: ${{ matrix.os != 'windows' && 'true' || 'false' }}
-          repro-version: v0.2.26
-          repro-build-pin: "b9cf09b07e2c780f314c4244e4c8df7988fc2e78"
+          repro-version: v0.2.36
+          repro-build-pin: "37a109c4e1cf650e6eb79b11d9fadf6e49e64614"
           gh-token: ${{ steps.ci_token.outputs.token }}
           # Keeps the Nix GitHub credential valid past the token's one-hour
           # lifetime: a job-scoped broker re-mints it while setup and the
@@ -147,18 +150,59 @@ jobs:
           attic-cache: ${{ vars.ATTIC_CACHE }}
           attic-endpoint: ${{ vars.ATTIC_ENDPOINT }}
 
-      - name: Assert newly built source and helper identity
+      - name: Assert the selected reprobuild and helper identity
+        # setup-reprobuild installs the pinned commit by one of two routes,
+        # and this step verifies whichever one it took, exactly:
+        # - source: it clones the pin into `.reprobuild-src`, builds it there
+        #   and puts that checkout's build/bin on PATH.
+        # - package (Linux only): it substitutes the pin's Nix package
+        #   (`github:metacraft-labs/reprobuild/<pin>#reprobuild`) from a
+        #   binary cache, admits it only if it is the output that flake
+        #   evaluates to here, and puts the package's bin/ on PATH, with the
+        #   Nix daemon helper from its libexec/. No source checkout is made.
+        # Any other layout fails.
         if: matrix.os != 'windows'
         shell: bash
+        env:
+          REPRO_PIN: 37a109c4e1cf650e6eb79b11d9fadf6e49e64614
         run: |
           set -euo pipefail
+          fail() { echo "::error::reprobuild identity: $*" >&2; exit 1; }
           source_root="${GITHUB_WORKSPACE}/${EVM_CI_NAMESPACE}/.reprobuild-src"
-          test "$(git -C "$source_root" rev-parse HEAD)" = b9cf09b07e2c780f314c4244e4c8df7988fc2e78
-          test -z "$(git -C "$source_root" status --porcelain)"
-          test "$(command -v repro)" = "${source_root}/build/bin/repro"
-          test "${REPROBUILD_NIX_DAEMON_BIN}" = "${source_root}/build/bin/reprobuild-nix-daemon"
-          test -x "${REPROBUILD_NIX_DAEMON_BIN}"
-          "${REPROBUILD_NIX_DAEMON_BIN}" --help
+          repro_path="$(command -v repro)" || fail "no repro on PATH"
+          helper="${REPROBUILD_NIX_DAEMON_BIN:?setup-reprobuild exported no REPROBUILD_NIX_DAEMON_BIN}"
+          if [ -e "$source_root" ]; then
+            echo "route: source build of ${REPRO_PIN} in ${source_root}"
+            test "$(git -C "$source_root" rev-parse HEAD)" = "$REPRO_PIN" \
+              || fail "${source_root} is not at ${REPRO_PIN}"
+            test -z "$(git -C "$source_root" status --porcelain)" \
+              || fail "${source_root} has local changes"
+            test "$repro_path" = "${source_root}/build/bin/repro" \
+              || fail "repro resolves to ${repro_path}, not the source build ${source_root}/build/bin/repro"
+            test "$helper" = "${source_root}/build/bin/reprobuild-nix-daemon" \
+              || fail "REPROBUILD_NIX_DAEMON_BIN is ${helper}, not the source build's helper"
+          elif [ "$RUNNER_OS" = Linux ]; then
+            pkg="$(nix --extra-experimental-features 'nix-command flakes' eval --raw --no-update-lock-file \
+              "github:metacraft-labs/reprobuild/${REPRO_PIN}#reprobuild.outPath")" \
+              || fail "could not evaluate the package of ${REPRO_PIN}"
+            echo "route: Nix package ${pkg} of ${REPRO_PIN}"
+            nix --extra-experimental-features nix-command path-info -- "$pkg" >/dev/null \
+              || fail "${pkg} is not a valid store path here"
+            # The package's bin/ is on PATH as a store path, which contains no
+            # symlinks, so `command -v` names it literally; compare the
+            # resolved paths as well so a symlinked PATH entry elsewhere that
+            # points into the package is still recognised as the package.
+            { test "$repro_path" = "${pkg}/bin/repro" \
+              || test "$(realpath -- "$repro_path")" = "$(realpath -- "${pkg}/bin/repro")"; } \
+              || fail "repro resolves to ${repro_path}, not ${pkg}/bin/repro"
+            { test "$helper" = "${pkg}/libexec/reprobuild-nix-daemon" \
+              || test "$(realpath -- "$helper")" = "$(realpath -- "${pkg}/libexec/reprobuild-nix-daemon")"; } \
+              || fail "REPROBUILD_NIX_DAEMON_BIN is ${helper}, not ${pkg}/libexec/reprobuild-nix-daemon"
+          else
+            fail "no source checkout at ${source_root}, and the package route exists only on Linux (this is ${RUNNER_OS})"
+          fi
+          test -x "$helper" || fail "${helper} is not executable"
+          "$helper" --help
           repro --version
 
       - name: Bind declared Windows POSIX tool companions

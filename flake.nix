@@ -4,7 +4,7 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
     flake-utils.url = "github:numtide/flake-utils";
-    reprobuild.url = "github:metacraft-labs/reprobuild/b9cf09b07e2c780f314c4244e4c8df7988fc2e78";
+    reprobuild.url = "github:metacraft-labs/reprobuild/37a109c4e1cf650e6eb79b11d9fadf6e49e64614";
   };
 
   outputs =
@@ -66,6 +66,21 @@
             EVM_CI_GIT = "${pkgs.git}/bin/git";
             EVM_CI_DIRENV = "${ciDirenv}/bin/direnv";
             EVM_CI_PYTHON = "${pkgs.python3}/bin/python3";
+
+            # `repro.nim` declares `zstd-dev` (zstd.h and libzstd for the
+            # ct-print decoder edge). With `--tool-provisioning=path`, which
+            # the macOS legs use, reprobuild realizes that package only from
+            # the prefix `ZSTD_DEV_PREFIX` names. The prefix must hold both
+            # `include/zstd.h` and `lib/libzstd`, and nixpkgs splits them
+            # across zstd's `dev` and `out` outputs, so the shell exports a
+            # joined prefix. Nix provisioning does not consult it.
+            ZSTD_DEV_PREFIX = "${pkgs.symlinkJoin {
+              name = "zstd-dev-prefix";
+              paths = [
+                pkgs.zstd.dev
+                pkgs.zstd.out
+              ];
+            }}";
             packages =
               with pkgs;
               [
