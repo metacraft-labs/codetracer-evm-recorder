@@ -50,14 +50,16 @@ class SingleUserStore(unittest.TestCase):
         # single-user install.
         self.assertNotEqual(os.getuid(), 0)
         bound = factory.principal(self.repro, store=self.store)
-        self.assertEqual(bound["resolved"], str(self.repro))
+        # `resolved` is canonical; on macOS the temp dir is reached through
+        # the /var -> /private/var link, so compare with the resolved path.
+        self.assertEqual(bound["resolved"], str(self.repro.resolve()))
         self.assertEqual(bound["mode"], 0o555)
 
     def test_a_link_into_the_store_binds_its_target(self):
         link = self.dir / "repro-link"
         link.symlink_to(self.repro)
         bound = factory.principal(link, store=self.store)
-        self.assertEqual(bound["resolved"], str(self.repro))
+        self.assertEqual(bound["resolved"], str(self.repro.resolve()))
         self.assertEqual(bound["link"], str(self.repro))
 
     def test_a_writable_store_path_is_refused(self):
