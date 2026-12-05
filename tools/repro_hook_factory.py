@@ -16,19 +16,176 @@ import errno
 import sys
 import tempfile
 import time
+from types import MappingProxyType
 
-PIN = '37a109c4e1cf650e6eb79b11d9fadf6e49e64614'
-LOCKED_SOURCE = {'type': 'github', 'owner': 'metacraft-labs', 'repo': 'reprobuild', 'rev': PIN, 'narHash': 'sha256-yX3J1U8U9zeexAQUSUhl/Dn3kFlMZAXyFZPsnVKXztg=', 'lastModified': 1795547479}
-SOURCE_SHA = 'f2eff59eb4474a600f72a8658e99fe03e7584a88ce5d35918eabe933822fd058'
+# The selected Reprobuild is the organisation's pin: pins/reprobuild.json in the
+# metacraft-github-actions revision this repository's flake.lock records (the
+# flake reaches the package through it, with builtins.getFlake). The factory
+# admits only a pinned revision reviewed here: the NAR hash of its complete
+# source and the sha256 of its hook-factory module. A pin with no entry is
+# refused, so moving the lock to a new pin needs a new reviewed entry, and the
+# managed bodies of install-canonical-hooks.py measured from that package.
+#
+# - 37a109c4e1cf650e6eb79b11d9fadf6e49e64614, v0.2.36: narHash from the pin and
+#   `nix flake prefetch`; the module digest from `git show
+#   <rev>:libs/repro_cli_support/src/repro_cli_support.nim | sha256sum`,
+#   2026-11-26.
+# - e6c41d0ab7b5f85cb41059064320c787bc14ca6c, v0.2.38: reviewed 2026-11-29 by
+#   the ct-review agent (an automated agent review, not a human one), which
+#   read `git diff 37a109c4 e6c41d0a` of the module: the managed hook-body
+#   generator and the hook contract are unchanged; the hook-time changes are
+#   the pre-commit re-pin keeping a non-advancing sibling pin with a notice
+#   instead of refusing, the pre-push record-store guard warning on (not
+#   refusing for) a disagreement between destination refs while still
+#   refusing any change to a published record, a pre-push refusal of a
+#   tracked develop overlay lock, and the post-commit cache-push trace
+#   shape. The new git invocations quote every argument and pass
+#   `--end-of-options`. narHash from the pin, recomputed with `nix flake
+#   prefetch`; the module digest recomputed from `git show
+#   <rev>:libs/repro_cli_support/src/repro_cli_support.nim | sha256sum`.
+# - 89a3b0f57f7a95a832aff040c38c5ef065545d87, v0.2.38: reviewed 2026-11-30 by
+#   the ct-review agent (an automated agent review, not a human one), which
+#   read `git diff e6c41d0a 89a3b0f5` of the module: the managed hook-body
+#   generator and the hook contract are unchanged (the ten bodies differ from
+#   e6c41d0a's only in the installing build's store path). The hook-time
+#   changes are a separate `mainline-advanced` pre-push refusal for a remote
+#   that moved on since the last fetch (still a refusal), develop overrides
+#   of an enclosing workspace honoured only for a lock that belongs to it,
+#   and lock-pinned producer checkouts given the object id `rev-parse`
+#   verified as hex, followed by `--`. `health --fix` now refuses to clone a
+#   sibling outside the workspace. The rest is build-engine work (cargo
+#   fetch edges, isolated rustc edges, memory-cap reporting, test counts).
+#   narHash from the pin, recomputed with `nix flake prefetch`; the module
+#   digest recomputed from `git show
+#   <rev>:libs/repro_cli_support/src/repro_cli_support.nim | sha256sum`.
+# - 44152a6de092454d28de1e37192adced0329362b, v0.2.38: reviewed 2026-12-01 by
+#   the ct-review agent (an automated agent review, not a human one), which
+#   read `git diff 89a3b0f5 44152a6d` of the module (+553/-117) and of the
+#   new companion_locks.nim it imports: the managed hook-body generator and
+#   the hook contract are unchanged (the ten bodies differ from 89a3b0f5's
+#   only in the installing build's store path). The hook-time changes: the
+#   pre-commit lock re-pin and `repro push --sync` also re-pin and stage the
+#   project's other committed solve files (`locks/*.lock`), rewriting only
+#   their sibling `deps` revisions and integrity, and only when the rewrite
+#   reads back as the re-pinned lock; the post-commit cache push records a
+#   failed push in the post-commit trace instead of discarding it. The new
+#   git invocations pass `--` before every path. The rest is build-engine
+#   work (Nix realisation-bound tool identity keys, portable-record
+#   bindings, RunQuota placement, `repro lock refresh --repin` reporting).
+#   narHash from the pin, recomputed with `nix flake prefetch`; the module
+#   digest recomputed from `git show
+#   <rev>:libs/repro_cli_support/src/repro_cli_support.nim | sha256sum`.
+# - bfcb795f7272b1c3fb878ebea1da044ce154f722, v0.2.38: reviewed 2026-12-02 by
+#   the ct-review agent (an automated agent review, not a human one), which
+#   read `git diff 44152a6d bfcb795f` of the module (+149/-9) and of
+#   companion_locks.nim (+31): the managed hook-body generator and the hook
+#   contract are unchanged (the ten bodies differ from 44152a6d's only in
+#   the installing build's store path). The changes are in the lock writers:
+#   a sibling that resolves to a directory with no commit or no fetch url is
+#   refused by name before the solve, and `repro lock refresh` / `solve
+#   --write` re-pin the companion solve files when they write the committed
+#   lock. Nothing new runs at hook time. narHash from the pin, recomputed
+#   with `nix flake prefetch`; the module digest recomputed from `git show
+#   <rev>:libs/repro_cli_support/src/repro_cli_support.nim | sha256sum`.
+# - 3e219067023a25db49132c427de19227ef2be12c, v0.2.38: reviewed 2026-12-03 by
+#   the ct-review agent (an automated agent review, not a human one), which
+#   read `git diff bfcb795f 3e219067` of the module (+1063/-296, 14
+#   commits). The hook contract is unchanged. The body generator only
+#   spells the installing build's path with `/` on a Windows host
+#   (82574873e4); POSIX bodies differ from bfcb795f's only in the store
+#   path. At hook time the post-commit report and the pre-push gate now
+#   add `/.repro/` to the root's managed info/exclude block before filing
+#   state there (e6acbcab96), hooks are installed in a repo-set primary's
+#   members (3e21906702), and the pre-push gate names an engine/recipe SDK
+#   mismatch (8ea0625337). The rest is outside the hooks: clone-integrity
+#   checks in health and branch, a shared portable provider compile, a
+#   probe of the PATH C compiler in path mode, per-user RunQuota daemon
+#   recovery, and the HCR wire format. narHash from the pin, recomputed
+#   with `nix flake metadata`; the module digest recomputed from `git show
+#   <rev>:libs/repro_cli_support/src/repro_cli_support.nim | sha256sum`.
+# - 7c1fa573fbc9349c979669fb8c20e5d6ca071cc5, v0.2.38: reviewed 2026-12-04 by
+#   the ct-review agent (an automated agent review, not a human one), which
+#   read `git diff 3e219067 7c1fa573` of the module (+997/-112, 31 commits
+#   in the range). The hook contract and body generator are unchanged;
+#   POSIX bodies differ from 3e219067's only in the store path. The pin
+#   skips 740ff299 and 8cc989b4: `repro lock update` (5d4fc56354) passed a
+#   lock's url and revisions to `git fetch` where git read them as options
+#   (command execution, reproduced), and `develop --all` and the workspace
+#   VCS clone, fetch and ls-remote did the same. 8cc989b44c and 7c1fa573fb
+#   refuse such values before any subprocess, end git's options with
+#   --end-of-options and disable ext::; the three attacks were re-run
+#   against this build and refused. At hook time the pre-push gate's
+#   sibling-pin evidence (ca5ab0461c) and RunQuota refusal text
+#   (d28c545ae7) change, and a refused per-user RunQuota daemon gets a
+#   daemon beside it (c7e06f0e01). The rest is tool provisioning, Nix
+#   realisation, sharded tests and nested-project lock update. narHash
+#   recomputed with `nix flake metadata`; the module digest with `git show
+#   <rev>:libs/repro_cli_support/src/repro_cli_support.nim | sha256sum`.
+PINS_INPUT = 'metacraft-github-actions'
+REVIEWED = MappingProxyType({
+    '37a109c4e1cf650e6eb79b11d9fadf6e49e64614': MappingProxyType({
+        'narHash': 'sha256-yX3J1U8U9zeexAQUSUhl/Dn3kFlMZAXyFZPsnVKXztg=',
+        'source_sha': 'f2eff59eb4474a600f72a8658e99fe03e7584a88ce5d35918eabe933822fd058',
+    }),
+    'e6c41d0ab7b5f85cb41059064320c787bc14ca6c': MappingProxyType({
+        'narHash': 'sha256-kHDYDw8mfx+UbbAxLzXBsWwL+9ZIsOgvuU8UIFoEwTA=',
+        'source_sha': 'cb2f5e2faf23a18c4e24faef5f8e7b38f0e9e63e5dd816d97041829aed13d42d',
+    }),
+    '89a3b0f57f7a95a832aff040c38c5ef065545d87': MappingProxyType({
+        'narHash': 'sha256-y9ejdG8r9rYMTsM69/dVErc6qi9DNa8aNXpZKCnhpv0=',
+        'source_sha': '7469ea2de571ae45422d542d70f05e77fb74d1deb90dbdb7f63febd8e4b73a3a',
+    }),
+    '44152a6de092454d28de1e37192adced0329362b': MappingProxyType({
+        'narHash': 'sha256-JJzr7/d6qxJGbHULEqs2EcinCrjpa1dok8Yn+QNhKcc=',
+        'source_sha': '13023f3aa1cd2a0fa6ff200811bb5567e64db29e050215fa9a8984dbfdf0ce0d',
+    }),
+    'bfcb795f7272b1c3fb878ebea1da044ce154f722': MappingProxyType({
+        'narHash': 'sha256-xdo/5h5mSVvkV3KF7+mmkqlWe2pTrAps8ZkaD2ugvZo=',
+        'source_sha': '5a90a46c99665ffb3e2d4043dcfbbafe24be6f7940c54fb35d49d516edcae038',
+    }),
+    '3e219067023a25db49132c427de19227ef2be12c': MappingProxyType({
+        'narHash': 'sha256-7M6itY9OLSzOgMhjbO1gF4X7Xj9giN8XT8vK+t9Zm3o=',
+        'source_sha': '228dd4817fb4dfaed88f10e30c8e9f99e7247fc2a3cfe415755dca0c8eb7de38',
+    }),
+    '7c1fa573fbc9349c979669fb8c20e5d6ca071cc5': MappingProxyType({
+        'narHash': 'sha256-io1eB6QP6FSkfSveIjN8OF4AUl7rN2+nkiUgdC36BK0=',
+        'source_sha': 'ca6d7799f4064730f838fd5eb32bfa0a9b6bc1fcbf2cbecf386d71aa4624eadb',
+    }),
+})
 HOOKS = ('pre-commit', 'pre-push', 'post-commit', 'post-checkout', 'post-merge')
 
 
-def principal(path: Path) -> dict:
+NIX_STORE = Path('/nix/store')
+
+
+def trusted_owner(resolved: Path, store: Path = NIX_STORE) -> int:
+    """The uid a principal at `resolved` must be owned by.
+
+    Outside the Nix store that is root. Inside it, it is the owner of the store
+    directory itself: root on a multi-user (daemon) install, but the installing
+    user on a single-user one, where every store path is that user's (a CI
+    runner on a single-user install refused the selected repro for this, run
+    46191267519). Either way it is the one account that can write the store,
+    so a store path owned by anyone else is still refused; only uid 0 being
+    the store's owner is not assumed.
+
+    `resolved` is a fully resolved path, so the store is resolved too before
+    the two are compared. Otherwise a store reached through a symlink, such
+    as anything under macOS's /tmp or /var (links to /private/tmp and
+    /private/var), never contains its own resolved paths.
+    """
+    store = store.resolve()
+    if resolved.is_relative_to(store):
+        return store.stat().st_uid
+    return 0
+
+
+def principal(path: Path, store: Path = NIX_STORE) -> dict:
     path = path.absolute()
     resolved = path.resolve(strict=True)
     meta = resolved.stat()
-    if not stat.S_ISREG(meta.st_mode) or meta.st_uid != 0 or meta.st_mode & 0o222:
-        raise RuntimeError('factory principal is not an immutable root-owned file: ' + str(path))
+    if not stat.S_ISREG(meta.st_mode) or meta.st_uid != trusted_owner(resolved, store) or meta.st_mode & 0o222:
+        raise RuntimeError('factory principal is not an immutable file owned by its store (or root): ' + str(path))
     return {'path': str(path), 'resolved': str(resolved),
             'mode': stat.S_IMODE(meta.st_mode), 'sha256': hashlib.sha256(resolved.read_bytes()).hexdigest(),
             'link': os.readlink(path) if path.is_symlink() else None}
@@ -215,6 +372,31 @@ def selected_derivation_body(decoded, drv):
     return body
 
 
+def selected_pin(owner: Path, nix: Path, env: dict[str, str]) -> dict:
+    """The reviewed Reprobuild pin the owning flake.lock selects."""
+    lock = json.loads((owner / 'flake.lock').read_text())
+    node = lock['nodes']['root']['inputs'].get(PINS_INPUT)
+    if not isinstance(node, str):
+        raise RuntimeError('owning lock does not select the tool pins input')
+    locked = lock['nodes'][node]['locked']
+    if (locked.get('type'), locked.get('owner'), locked.get('repo')) != ('github', 'metacraft-labs', 'metacraft-github-actions') \
+            or not re.fullmatch(r'[0-9a-f]{40}', str(locked.get('rev'))) or not str(locked.get('narHash', '')).startswith('sha256-'):
+        raise RuntimeError('owning lock does not select an immutable tool pins revision')
+    attrs = ' '.join(f'{key} = {json.dumps(locked[key])};' for key in ('type', 'owner', 'repo', 'rev', 'narHash'))
+    tree = Path(terminal([str(nix), 'eval', '--raw', '--expr', '(builtins.fetchTree { ' + attrs + ' }).outPath'], owner, env))
+    if tree.parent != Path('/nix/store'):
+        raise RuntimeError('tool pins revision is outside immutable store authority')
+    pin = json.loads((tree / 'pins/reprobuild.json').read_text())
+    if (pin.get('schema'), pin.get('tool'), pin.get('owner'), pin.get('repo')) != (1, 'reprobuild', 'metacraft-labs', 'reprobuild'):
+        raise RuntimeError('tool pins revision has no Reprobuild pin of the known schema')
+    reviewed = REVIEWED.get(pin.get('rev'))
+    if reviewed is None:
+        raise RuntimeError('the pinned Reprobuild revision ' + str(pin.get('rev')) + ' has no reviewed hook-factory entry')
+    if pin.get('narHash') != reviewed['narHash']:
+        raise RuntimeError('the pinned Reprobuild source differs from the reviewed one')
+    return {'rev': pin['rev'], 'narHash': reviewed['narHash'], 'source_sha': reviewed['source_sha']}
+
+
 class SelectedFactory:
     def __init__(self, repro: Path, git: Path, owner: Path):
         self.owner = owner
@@ -225,15 +407,12 @@ class SelectedFactory:
             raise RuntimeError('declared factory package/source/derivation must be immutable Nix store roles')
         if repro.absolute() != package / 'bin/repro':
             raise RuntimeError('selected executable differs from the declared complete package')
-        lock = json.loads((owner / 'flake.lock').read_text())
-        node = lock['nodes']['root']['inputs']['reprobuild']
-        if not isinstance(node, str) or lock['nodes'][node]['locked'] != LOCKED_SOURCE:
-            raise RuntimeError('owning lock does not select the reviewed exact Repro source')
-        module = source / 'libs/repro_cli_support/src/repro_cli_support.nim'
-        if hashlib.sha256(module.read_bytes()).hexdigest() != SOURCE_SHA:
-            raise RuntimeError('declared actual factory source bytes differ')
         nix = Path(shutil.which('nix') or '')
         nix_store = Path(shutil.which('nix-store') or '')
+        self.pin = selected_pin(owner, nix, self.env)
+        module = source / 'libs/repro_cli_support/src/repro_cli_support.nim'
+        if hashlib.sha256(module.read_bytes()).hexdigest() != self.pin['source_sha']:
+            raise RuntimeError('declared actual factory source bytes differ')
         self.principals = {str(p): principal(p) for p in (repro, git, nix, nix_store, module)}
         if sys.platform == 'darwin':
             self.os_observer = Path('/bin/ps')
@@ -252,7 +431,7 @@ class SelectedFactory:
             self.principals[str(p)] = principal(p)
         # The runtime controller additionally binds ELF/Mach-O loader/dependency
         # closure before qualification; wrapper resolution alone is insufficient.
-        if terminal([str(nix), 'hash', 'path', '--sri', str(source)], owner, self.env) != LOCKED_SOURCE['narHash']:
+        if terminal([str(nix), 'hash', 'path', '--sri', str(source)], owner, self.env) != self.pin['narHash']:
             raise RuntimeError('complete selected source NAR differs from the reviewed immutable input')
         # Query the actual selected output's supported metadata instead of
         # injecting .drvPath string context into the consuming dev shell.
@@ -266,8 +445,9 @@ class SelectedFactory:
                                 for p in (owner / 'flake.nix', owner / 'flake.lock', Path(__file__))}
             principal_bindings = dict(self.principals)
             expression = ('let f = builtins.getFlake ' + json.dumps(str(owner)) + '; '
-                            'p = f.inputs.reprobuild.packages.${builtins.currentSystem}.default; '
-                            'in { drv = p.drvPath; out = p.outPath; source = toString f.inputs.reprobuild; }')
+                            'r = builtins.getFlake f.inputs.' + PINS_INPUT + '.pins.reprobuild.flakeRef; '
+                            'p = r.packages.${builtins.currentSystem}.default; '
+                            'in { drv = p.drvPath; out = p.outPath; source = toString r; }')
             evaluated = json.loads(terminal([str(nix), 'eval', '--impure', '--json', '--expr', expression], owner, self.env))
             if set(evaluated) != {'drv', 'out', 'source'} or evaluated['out'] != str(package):
                 raise RuntimeError('declared constructor does not select the exact actual output')
@@ -277,7 +457,7 @@ class SelectedFactory:
             if valid_deriver_path and restored_drv != drv:
                 raise RuntimeError('declared constructor differs from retained output deriver metadata')
             evaluated_source = Path(evaluated['source'])
-            if not str(evaluated_source).startswith('/nix/store/') or terminal([str(nix), 'hash', 'path', '--sri', str(evaluated_source)], owner, self.env) != LOCKED_SOURCE['narHash']:
+            if not str(evaluated_source).startswith('/nix/store/') or terminal([str(nix), 'hash', 'path', '--sri', str(evaluated_source)], owner, self.env) != self.pin['narHash']:
                 raise RuntimeError('declared constructor input differs from the exact locked source')
             if owner_bindings != {str(p): hashlib.sha256(p.read_bytes()).hexdigest()
                                     for p in (owner / 'flake.nix', owner / 'flake.lock', Path(__file__))} or any(principal(Path(p)) != value for p, value in principal_bindings.items()):
@@ -297,11 +477,11 @@ class SelectedFactory:
             raise RuntimeError('constructor source is outside immutable store authority')
         # Nix copies the input path under a new store name; full NAR identity,
         # not lexical path equality, binds every byte, mode and link target.
-        if terminal([str(nix), 'hash', 'path', '--sri', str(constructed_source)], owner, self.env) != LOCKED_SOURCE['narHash']:
+        if terminal([str(nix), 'hash', 'path', '--sri', str(constructed_source)], owner, self.env) != self.pin['narHash']:
             raise RuntimeError('complete constructor source differs from locked input')
         constructed_module = constructed_source / 'libs/repro_cli_support/src/repro_cli_support.nim'
         self.principals[str(constructed_module)] = principal(constructed_module)
-        if self.principals[str(constructed_module)]['sha256'] != SOURCE_SHA:
+        if self.principals[str(constructed_module)]['sha256'] != self.pin['source_sha']:
             raise RuntimeError('actual constructor factory module differs')
         output = body['outputs']['out']['path']
         # This selected Nix schema reports a store basename; accept precisely
