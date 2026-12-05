@@ -121,6 +121,23 @@ from types import MappingProxyType
 #   realisation, sharded tests and nested-project lock update. narHash
 #   recomputed with `nix flake metadata`; the module digest with `git show
 #   <rev>:libs/repro_cli_support/src/repro_cli_support.nim | sha256sum`.
+# - 966f1503976a41df11c0e693142eb0e971e43058, v0.2.38: reviewed 2026-12-05 by
+#   the ct-review agent (an automated agent review, not a human one), which
+#   read `git diff 7c1fa573 966f1503` of the module (+397/-61, 37 commits
+#   in the range). The hook contract and body generator are unchanged;
+#   POSIX bodies differ from 7c1fa573's only in the store path. New:
+#   deletes and checkout writes steered by committed content never go
+#   through a symbolic link or junction (9fbd7b500f, 966f150397), and a
+#   Nix realisation's receipt names only the derivation's outputs
+#   (069635fba5, the cold-store compiler fix). At hook time the pre-push
+#   gate judges a linked worktree in its own workspace against that
+#   workspace's siblings (75f0d1697f), refuses a solve RunQuota could not
+#   serve as gate_runquota_unavailable instead of blaming the recipe
+#   (ce5f98f93e), and push --sync refuses a member reached through a link.
+#   The lock-update, revision and clone attacks of the 7c1fa573 review
+#   are still refused by this build. narHash recomputed with `nix flake
+#   metadata`; the module digest with `git show
+#   <rev>:libs/repro_cli_support/src/repro_cli_support.nim | sha256sum`.
 PINS_INPUT = 'metacraft-github-actions'
 REVIEWED = MappingProxyType({
     '37a109c4e1cf650e6eb79b11d9fadf6e49e64614': MappingProxyType({
@@ -150,6 +167,10 @@ REVIEWED = MappingProxyType({
     '7c1fa573fbc9349c979669fb8c20e5d6ca071cc5': MappingProxyType({
         'narHash': 'sha256-io1eB6QP6FSkfSveIjN8OF4AUl7rN2+nkiUgdC36BK0=',
         'source_sha': 'ca6d7799f4064730f838fd5eb32bfa0a9b6bc1fcbf2cbecf386d71aa4624eadb',
+    }),
+    '966f1503976a41df11c0e693142eb0e971e43058': MappingProxyType({
+        'narHash': 'sha256-gqdCO+IOvDlAtjZdagYf1pTF8Lx/bnRqhkZS8t+fDBc=',
+        'source_sha': '39b7f5f85b8fb2fa6343ec6ed846026c8b9dd195777202dd5cbdc955cc442f22',
     }),
 })
 HOOKS = ('pre-commit', 'pre-push', 'post-commit', 'post-checkout', 'post-merge')
