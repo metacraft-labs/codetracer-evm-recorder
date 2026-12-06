@@ -1055,7 +1055,7 @@ async fn record(args: RecordArgs) -> Result<()> {
         .initialize()
         .context("failed to initialize EvmRecorder")?;
 
-    let source_path_ref: &Path = source_copy_path.as_path();
+    let source_path_ref: &Path = source_path.as_path();
     recorder
         .record_from_structlog(
             struct_logs,
@@ -1282,7 +1282,7 @@ async fn record_yul(args: RecordArgs, source_path: &Path, out_dir: &Path) -> Res
         .initialize()
         .context("failed to initialize EvmRecorder")?;
 
-    let source_path_ref: &Path = source_copy_path.as_path();
+    let source_path_ref: &Path = source_path;
     recorder
         .record_from_structlog(
             struct_logs,

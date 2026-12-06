@@ -464,6 +464,46 @@ fn test_recorded_trace_via_ct_print_json() {
         paths
     );
 
+    // Unstripped paths must reference the canonical input source_path (not
+    // the copy inside out_dir) so Ctrl+R / editor navigation opens the real
+    // user source file.
+    let unstripped_output = Command::new(&ct_print)
+        .args(["--full"])
+        .arg(&ct_files[0])
+        .output()
+        .expect("failed to run unstripped ct-print --full");
+    assert!(
+        unstripped_output.status.success(),
+        "unstripped ct-print --full should succeed; stderr: {}",
+        String::from_utf8_lossy(&unstripped_output.stderr)
+    );
+    let unstripped_doc: serde_json::Value = serde_json::from_slice(&unstripped_output.stdout)
+        .expect("unstripped ct-print --full should emit valid JSON");
+    let canonical_fixture = flow_test_source()
+        .canonicalize()
+        .expect("FlowTest.sol should canonicalize");
+    let canonical_str = canonical_fixture.to_string_lossy();
+    let unstripped_paths: Vec<&str> = unstripped_doc["paths"]
+        .as_array()
+        .expect("unstripped paths array")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        unstripped_paths
+            .iter()
+            .any(|p| *p == canonical_str.as_ref()),
+        "expected canonical source path `{canonical_str}` in unstripped paths; got {unstripped_paths:?}"
+    );
+    let out_dir_copy = out_dir.join("FlowTest.sol");
+    let out_dir_copy_str = out_dir_copy.to_string_lossy();
+    assert!(
+        !unstripped_paths
+            .iter()
+            .any(|p| *p == out_dir_copy_str.as_ref()),
+        "unstripped paths must not point to trace-dir copy `{out_dir_copy_str}`; got {unstripped_paths:?}"
+    );
+
     // ----- Step / call counts ----------------------------------------
     // The EVM recorder emits column-aware step events: one step per
     // distinct `(line, column)` transition rather than one per source
@@ -601,24 +641,16 @@ fn test_recorded_trace_via_ct_print_json() {
         }
     }
 
-    // ----- Exact decoded byte values (anchored on stable snapshots) ---
-    // Collect every (varname, raw_hex) pair surfaced by step events.
-    // The EVM recorder snapshots stack/memory at every JUMP/PUSH
-    // transition, so any single var name surfaces multiple values
-    // across a step (mixing source values with dispatcher noise).
-    // We assert that each canonical (var, value) pair appears at
-    // least once across the whole trace — these are the values that
-    // the source-level semantics of `compute()` guarantee:
+    // ----- Exact decoded values (anchored on stable snapshots) --------
+    // Small integer storage writes (`SSTORE`), carry-forwards, and internal
+    // call args now decode as `ValueRecord::Int` (decimal) rather than `Raw`
+    // hex.  Verify that each canonical (var, int_value) pair guaranteed by
+    // `compute()` appears at least once across the trace:
     //
-    //   * `storedA = a = 10`              → Raw `0xa`
-    //   * `storedResult = add(10, 20) = 30` → Raw `0x1e`
-    //   * `add(x = 10, y = 20)`           → Raw `0xa` and `0x14`
-    //
-    // The `x = 0xa` / `y = 0x14` pair specifically verifies the
-    // AST-aware stack-label seeding fix from
-    // `AUDIT-CTFS-2026-05.md` §4 — the recorder reads the concrete
-    // EVM stack at `JumpType::Into` to recover the callee parameters.
-    let observed_vars: Vec<(String, String)> = events
+    //   * `storedA = a = 10`              → Int(10)
+    //   * `storedResult = add(10, 20) = 30` → Int(30)
+    //   * `add(x = 10, y = 20)`           → Int(10) and Int(20)
+    let observed_ints: Vec<(String, i64)> = events
         .iter()
         .filter(|e| e["kind"] == "step")
         .flat_map(|e| {
@@ -629,26 +661,47 @@ fn test_recorded_trace_via_ct_print_json() {
                 .into_iter()
         })
         .filter_map(|v| {
+            if v["value"]["kind"].as_str() != Some("Int") {
+                return None;
+            }
             let name = v["varname"].as_str()?.to_string();
-            let r = v["value"]["r"].as_str()?.to_string();
-            Some((name, r))
+            let i = v["value"]["i"].as_i64()?;
+            Some((name, i))
         })
         .collect();
 
-    // The canonical EVM byte-level snapshots: storedA = 10 (= 0xa),
-    // storedResult = add(10, 20) = 30 (= 0x1e), and the recovered add
-    // parameters x = 10, y = 20.
-    let expected: &[(&str, &str)] = &[
-        ("storedA", "0xa"),
-        ("storedResult", "0x1e"),
-        ("x", "0xa"),
-        ("y", "0x14"),
-    ];
+    let expected: &[(&str, i64)] = &[("storedA", 10), ("storedResult", 30), ("x", 10), ("y", 20)];
     for (name, value) in expected {
         assert!(
-            observed_vars.iter().any(|(n, v)| n == name && v == value),
-            "expected step variable `{name}` = Raw `{value}` in --full output; \
-             observed = {observed_vars:?}"
+            observed_ints.iter().any(|(n, v)| n == name && v == value),
+            "expected step variable `{name}` = Int({value}) in --full output; \
+             observed = {observed_ints:?}"
         );
     }
+
+    // Internal call arguments for `add(x, y)` must also decode as Int.
+    let add_call = events
+        .iter()
+        .find(|e| e["kind"] == "call_entry" && e["function"] == "add")
+        .expect("expected call_entry for `add`");
+    let add_args: Vec<(String, Option<i64>)> = add_call["args"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|a| {
+            let name = a["varname"].as_str().unwrap_or("").to_string();
+            let val = if a["value"]["kind"].as_str() == Some("Int") {
+                a["value"]["i"].as_i64()
+            } else {
+                None
+            };
+            (name, val)
+        })
+        .collect();
+    assert_eq!(
+        add_args,
+        vec![("x".to_string(), Some(10)), ("y".to_string(), Some(20))],
+        "internal call args for `add` must decode as decimal Int"
+    );
 }

@@ -174,10 +174,7 @@ fn build_compound_value(
                 .get(&abs_slot)
                 .copied()
                 .unwrap_or(alloy::primitives::U256::ZERO);
-            elements.push(ValueRecord::Raw {
-                r: format!("0x{:x}", raw),
-                type_id: element_type_id,
-            });
+            elements.push(value_record_for_local(raw, "uint256", element_type_id));
         }
         let _ = layout; // currently unused; kept for symmetry/future use
         Some(ValueRecord::Sequence {
@@ -363,10 +360,7 @@ fn stage_internal_call_args(
         let value = stack[first_param_slot + idx];
         let type_kind = type_kind_for_solidity_type(&param.type_name);
         let type_id = TraceWriter::ensure_type_id(writer, type_kind, &param.type_name);
-        let val_record = ValueRecord::Raw {
-            r: format!("0x{:x}", value),
-            type_id,
-        };
+        let val_record = value_record_for_local(value, &param.type_name, type_id);
         writer.arg(&param.name, val_record);
     }
 
@@ -1150,7 +1144,6 @@ impl EvmRecorder {
                 let value = stack[stack.len() - 2];
 
                 let slot_decimal = slot.to_string();
-                let value_hex = format!("0x{:x}", value);
 
                 // Try to resolve the variable name (M11 category 2):
                 //
@@ -1199,10 +1192,7 @@ impl EvmRecorder {
                 let type_id =
                     TraceWriter::ensure_type_id(&mut *self.writer, TypeKind::Int, &type_name);
 
-                let val = ValueRecord::Raw {
-                    r: value_hex,
-                    type_id,
-                };
+                let val = value_record_for_local(value, &type_name, type_id);
                 // Cache the storage variable for carry-forward to subsequent steps.
                 storage_state.insert(var_name.clone(), val.clone());
                 TraceWriter::register_variable_with_full_value(&mut *self.writer, &var_name, val);
@@ -1980,7 +1970,6 @@ impl EvmRecorder {
                 let value = stack[stack.len() - 2];
 
                 let slot_decimal = slot.to_string();
-                let value_hex = format!("0x{:x}", value);
 
                 let mn_idx = (log.depth as usize).saturating_sub(1);
                 let mapped_name = mapping_slot_names_per_frame
@@ -2019,10 +2008,7 @@ impl EvmRecorder {
 
                 let type_id =
                     TraceWriter::ensure_type_id(&mut *self.writer, TypeKind::Int, &type_name);
-                let val = ValueRecord::Raw {
-                    r: value_hex,
-                    type_id,
-                };
+                let val = value_record_for_local(value, &type_name, type_id);
                 // Cache for carry-forward to subsequent steps in this frame.
                 let ss_idx = (log.depth as usize).saturating_sub(1);
                 while storage_states.len() <= ss_idx {

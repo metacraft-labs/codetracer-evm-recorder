@@ -399,9 +399,10 @@ fn assert_step_value_kinds_eq(doc: &serde_json::Value, expected: &[&str]) {
     );
 }
 
-/// Decode every observed `(varname, value_hex)` pair from step events,
+/// Decode every observed `(varname, formatted_value)` pair from step events,
 /// in emission order.  Used to assert exact decoded values for storage
-/// writes.  Stops at the first non-`Raw` value (asserts via the helper).
+/// writes: small integers decode as `Int` (decimal string), and non-integer /
+/// wide values decode as `Raw` (`0x...`).
 fn observed_step_var_pairs(doc: &serde_json::Value) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for ev in doc["events"].as_array().expect("events array") {
@@ -412,15 +413,22 @@ fn observed_step_var_pairs(doc: &serde_json::Value) -> Vec<(String, String)> {
             continue;
         };
         for v in vars {
-            let kind = v["value"]["kind"].as_str().unwrap_or("");
-            assert_eq!(
-                kind, "Raw",
-                "step var must decode as Raw; got {}",
-                v["value"]
-            );
             let name = v["varname"].as_str().unwrap_or("").to_string();
-            let r = v["value"]["r"].as_str().unwrap_or("").to_string();
-            out.push((name, r));
+            let val = match v["value"]["kind"].as_str().unwrap_or("") {
+                "Int" => v["value"]["i"]
+                    .as_i64()
+                    .unwrap_or_else(|| panic!("Int var `{name}` missing `i`: {}", v["value"]))
+                    .to_string(),
+                "Raw" => v["value"]["r"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("Raw var `{name}` missing `r`: {}", v["value"]))
+                    .to_string(),
+                other => panic!(
+                    "step var `{name}` must decode as Int or Raw; got {other}: {}",
+                    v["value"]
+                ),
+            };
+            out.push((name, val));
         }
     }
     out
@@ -954,10 +962,9 @@ fn test_nested_calls_via_ct_print_full() {
 
     // --- value variants ---
     // Locals (`seed`, `v`, `r`, `m`, `i`, `a`, `b`) and the storage
-    // `stored` carry-forward all surface in step events: locals as
-    // `Int` (small u256 values that fit in i64), storage carry-
-    // forward as `Raw`.
-    assert_step_value_kinds_eq(&doc, &["Int", "Raw"]);
+    // `stored` carry-forward all surface as `Int` (small u256 values
+    // that fit in i64).
+    assert_step_value_kinds_eq(&doc, &["Int"]);
 
     // --- io / event emission ---
     let ios = observed_io_events(&doc);
@@ -1190,25 +1197,14 @@ fn test_storage_ops_via_ct_print_full() {
 
     // --- value variants ---
     // Locals (`ra`, `rb`, `rc`) and the storage carry-forward of
-    // `a`, `b`, `c` all surface in step events: locals as `Int`
-    // (small u256 values), storage carry-forward as `Raw`.
-    assert_step_value_kinds_eq(&doc, &["Int", "Raw"]);
+    // `a`, `b`, `c` all surface in step events as `Int` (small u256
+    // values).
+    assert_step_value_kinds_eq(&doc, &["Int"]);
 
     // --- decoded storage values ---
     // After the three SSTOREs the storage variables `a`, `b`, `c`
-    // must surface with the literal hex values 0xa, 0x14, 0x1e.
-    // We collect every (varname, value) pair for the three storage
-    // slots across all step events and assert that the final write
-    // of each storage slot matches the source-program literal.
-    //
-    // We can't use `observed_step_var_pairs` here because the
-    // recorder now emits the read-back locals (`ra`, `rb`, `rc`)
-    // as `Int` ValueRecords (see the `assert_step_value_kinds_eq`
-    // assertion above) and that helper hard-asserts every var is
-    // `Raw`.  Filtering by storage name in this block keeps the
-    // helper usable for tests that only have Raw storage carry-
-    // forwards (delegate_call, custom_errors, ...).
-    let mut storage_pairs: Vec<(String, String)> = Vec::new();
+    // must surface with the decimal integer values 10, 20, 30.
+    let mut storage_pairs: Vec<(String, i64)> = Vec::new();
     for ev in doc["events"].as_array().expect("events array") {
         if ev["kind"] != "step" {
             continue;
@@ -1223,32 +1219,32 @@ fn test_storage_ops_via_ct_print_full() {
             }
             assert_eq!(
                 v["value"]["kind"].as_str().unwrap_or(""),
-                "Raw",
-                "storage var {name} must decode as Raw; got {}",
+                "Int",
+                "storage var {name} must decode as Int; got {}",
                 v["value"]
             );
-            let r = v["value"]["r"].as_str().unwrap_or("").to_string();
-            storage_pairs.push((name, r));
+            let i = v["value"]["i"].as_i64().unwrap();
+            storage_pairs.push((name, i));
         }
     }
     let last_a = storage_pairs
         .iter()
         .rev()
         .find(|(n, _)| n == "a")
-        .map(|(_, v)| v.as_str());
+        .map(|(_, v)| *v);
     let last_b = storage_pairs
         .iter()
         .rev()
         .find(|(n, _)| n == "b")
-        .map(|(_, v)| v.as_str());
+        .map(|(_, v)| *v);
     let last_c = storage_pairs
         .iter()
         .rev()
         .find(|(n, _)| n == "c")
-        .map(|(_, v)| v.as_str());
-    assert_eq!(last_a, Some("0xa"), "storage a must end at 10 (0xa)");
-    assert_eq!(last_b, Some("0x14"), "storage b must end at 20 (0x14)");
-    assert_eq!(last_c, Some("0x1e"), "storage c must end at 30 (0x1e)");
+        .map(|(_, v)| *v);
+    assert_eq!(last_a, Some(10), "storage a must end at 10");
+    assert_eq!(last_b, Some(20), "storage b must end at 20");
+    assert_eq!(last_c, Some(30), "storage c must end at 30");
 
     // --- io ---
     let ios = observed_io_events(&doc);
@@ -1328,8 +1324,8 @@ fn test_events_test_via_ct_print_full() {
     // --- value variants ---
     // EventsTest.run() declares no parameters or named locals, so
     // the only values surfaced in step events are the storage
-    // carry-forward of `stored` (Raw u256).
-    assert_step_value_kinds_eq(&doc, &["Raw"]);
+    // carry-forward of `stored` (`Int`).
+    assert_step_value_kinds_eq(&doc, &["Int"]);
 
     // --- io events ---
     let ios = observed_io_events(&doc);
@@ -1669,7 +1665,7 @@ fn test_map_struct_arr_via_ct_print_full() {
     //
     // run() returns the sum `slots[0]+slots[1]+slots[2]+record.value`
     // but does not bind it to a named local, so no `Int` kind appears.
-    assert_step_value_kinds_eq(&doc, &["Raw", "Sequence", "Struct"]);
+    assert_step_value_kinds_eq(&doc, &["Int", "Raw", "Sequence", "Struct"]);
 
     // --- io ---
     let ios = observed_io_events(&doc);
@@ -2091,8 +2087,8 @@ fn test_delegate_call_via_ct_print_full() {
         .map(|(_, v)| v.as_str());
     assert_eq!(
         last_stored,
-        Some("0x2a"),
-        "DelegateCall.stored must end at 42 (0x2a) — the DELEGATECALL \
+        Some("42"),
+        "DelegateCall.stored must end at 42 — the DELEGATECALL \
          must write the proxy's storage slot, not the impl's"
     );
 
@@ -3199,8 +3195,8 @@ fn test_payable_deposit_via_ct_print_full() {
         .map(|(_, v)| v.as_str());
     assert_eq!(
         last_balance,
-        Some("0x64"),
-        "deposit(--value=100) must credit `balance` to 100 (0x64)"
+        Some("100"),
+        "deposit(--value=100) must credit `balance` to 100"
     );
 
     // --- io: Deposited(amount=100, newBalance=100) ---
@@ -3626,11 +3622,10 @@ fn test_receive_fallback_receive_path_via_ct_print_full() {
     );
 
     // --- value variants ---
-    // No `Int` here: the only locals are `(bool ok, )` (decoded as
-    // `Raw` because the recorder treats the destructuring-tuple slot
-    // as raw bytes) and storage carry-forward for `receivedCount` /
-    // `lastValue`.
-    assert_step_value_kinds_eq(&doc, &["Raw"]);
+    // `(bool ok, )` decodes as `Raw` (destructuring-tuple slot), while
+    // storage carry-forward for `receivedCount` / `lastValue` decodes as
+    // `Int`.
+    assert_step_value_kinds_eq(&doc, &["Int", "Raw"]);
 
     // --- call sequence: exactly one external CALL ---
     let entries = observed_call_entry_funcs(&doc);
@@ -3652,7 +3647,7 @@ fn test_receive_fallback_receive_path_via_ct_print_full() {
         .map(|(_, v)| v.as_str());
     assert_eq!(
         last_count,
-        Some("0x1"),
+        Some("1"),
         "receivedCount must be incremented to 1 by the receive() handler"
     );
 
@@ -3778,7 +3773,7 @@ fn test_receive_fallback_fallback_path_via_ct_print_full() {
         .map(|(_, v)| v.as_str());
     assert_eq!(
         last_count,
-        Some("0x1"),
+        Some("1"),
         "fallbackCount must be incremented to 1 by the fallback() handler"
     );
 
@@ -5232,9 +5227,8 @@ fn test_yul_pure_via_ct_print_full() {
     for (name, value) in &storage_writes {
         assert_eq!(name, "storage[0]");
         assert_eq!(
-            value, "0x2a",
-            "storage[0] must hold 0x2a = 42 = 15 + 27 (computeAdd's \
-             result)"
+            value, "42",
+            "storage[0] must hold 42 = 15 + 27 (computeAdd's result)"
         );
     }
 }
