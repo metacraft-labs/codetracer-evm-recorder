@@ -189,7 +189,13 @@ def trusted_owner(resolved: Path, store: Path = NIX_STORE) -> int:
     46191267519). Either way it is the one account that can write the store,
     so a store path owned by anyone else is still refused; only uid 0 being
     the store's owner is not assumed.
+
+    `resolved` is a fully resolved path, so the store is resolved too before
+    the two are compared. Otherwise a store reached through a symlink, such
+    as anything under macOS's /tmp or /var (links to /private/tmp and
+    /private/var), never contains its own resolved paths.
     """
+    store = store.resolve()
     if resolved.is_relative_to(store):
         return store.stat().st_uid
     return 0
