@@ -106,26 +106,16 @@ jobs:
           printf '%s\n' "$git_root/bin" >> "$GITHUB_PATH"
 
       - name: Setup dev env
-        # setup-dev-env 186926e: the source-built Reprobuild's RunQuota, io-mon
-        # and hook-library siblings default to the revisions that
-        # repro-build-pin's flake.lock records, not to their `dev` tips. Since
-        # 67ad508 it also hands later steps the sibling-first sources the
-        # Reprobuild dev shell exports (SHM_QUEUE_SRC and the others). An
-        # engine built from a reprobuild checkout compiles a recipe only
-        # against the revisions that checkout pins for them, so without these
-        # `repro exec` stops at "no acceptable source for SHM_QUEUE_SRC".
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@186926e295d5aa74020e547ec9b9062d6ce9f5fb
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         env:
           EVM_CI_GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
         with:
           env-flavor: ${{ inputs.env-flavor }}
           sibling-strategy: repro-lock
-          # reprobuild v0.2.36 (37a109c4e1), the revision the owning flake.nix
-          # selects. Every leg here is Unix and builds that commit from source;
-          # repro-version names the same release for the record.
-          repro-from-source: "true"
-          repro-version: v0.2.36
-          repro-build-pin: "37a109c4e1cf650e6eb79b11d9fadf6e49e64614"
+          # The Reprobuild engine is the fleet pin, the action's default:
+          # `pins/reprobuild.json` in metacraft-labs/metacraft-github-actions,
+          # the pin the owning flake.nix also selects (through its
+          # metacraft-github-actions input), with the siblings it locks.
           consumer-directory: ${{ env.EVM_CI_NAMESPACE }}/codetracer-evm-recorder
           workspace-directory: ${{ env.EVM_CI_NAMESPACE }}
           gh-token: ${{ steps.app-token.outputs.token }}

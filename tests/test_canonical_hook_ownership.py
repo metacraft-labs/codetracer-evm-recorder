@@ -8,24 +8,21 @@ The workspace cases start from the ten managed bodies a previously selected
 package actually wrote, kept byte for byte under
 tests/fixtures/legacy-managed-hooks-<revision>/: reprobuild 76659f,
 reprobuild v0.2.20 (a650b20), v0.2.23 (9dbf4e7), v0.2.24 (7c670d2),
-v0.2.26 (b9cf09b) and v0.2.35 (2e0c670). They are captured output, not a
-mock: none of these
+v0.2.26 (b9cf09b), v0.2.35 (2e0c670), v0.2.36 (37a109c) and v0.2.38
+(e6c41d0, 89a3b0f, 44152a6, bfcb795 and 3e21906). They are captured output, not a mock: none of these
 packages is part of the declared shell, and each fixture must hash to its
 role's entry in that revision's set in the installer's
 LEGACY_MANAGED_BODY_SETS before it is used, so a drifted fixture fails the
 test instead of being admitted. The v0.2.20,
-v0.2.23, v0.2.24, v0.2.26 and v0.2.35 fixtures are the factory bodies (refusal-record
+v0.2.23, v0.2.24, v0.2.26, v0.2.35, v0.2.36 and v0.2.38 (e6c41d0, 89a3b0f, 44152a6, bfcb795, 3e21906) fixtures are the factory bodies (refusal-record
 directory `''`); the workspace cases bake into them the value the real
 current engine wrote for the same checkout, as an ensure run of that release
 there would have.
 
-The selected package carries reprobuild 4c49e746a6, so a plain
-`repro hooks ensure --vcs` refuses every one of those older bodies whose
-contract token it does not generate (`refused-foreign-contract`). That is
-all of them except the v0.2.35 bodies: v0.2.36 writes the same contract
-tokens and differs only in the package path the bodies name, so its plain
-ensure replaces them, and the installer's re-anchor ends in the same bodies.
-The migration cases therefore prove that the
+The selected package (the organisation pin, v0.2.38 at 3e219067) carries reprobuild
+4c49e746a6, so a plain `repro hooks ensure --vcs` refuses the bodies of every
+older release whose contract differs (`refused-foreign-contract`; v0.2.35,
+v0.2.36 and v0.2.38 at e6c41d0, 89a3b0f5, 44152a6d, bfcb795f and 3e219067 share its contract). The migration cases therefore prove that the
 installer re-anchors deliberately, and only bodies of a known older set:
 `test_plain_ensure_refuses_legacy_bodies` holds the refusal itself, against
 the real engine, so the migrations cannot pass by the engine having stopped
@@ -52,6 +49,12 @@ LEGACY_FIXTURES = {
     "7c670d248b936188f8aad689f32bb7e64522c5ac": ROOT / "tests/fixtures/legacy-managed-hooks-7c670d2",
     "b9cf09b07e2c780f314c4244e4c8df7988fc2e78": ROOT / "tests/fixtures/legacy-managed-hooks-b9cf09b",
     "2e0c670b3a9f35e24d33a6235cc98de6d76ec3dd": ROOT / "tests/fixtures/legacy-managed-hooks-2e0c670",
+    "37a109c4e1cf650e6eb79b11d9fadf6e49e64614": ROOT / "tests/fixtures/legacy-managed-hooks-37a109c",
+    "e6c41d0ab7b5f85cb41059064320c787bc14ca6c": ROOT / "tests/fixtures/legacy-managed-hooks-e6c41d0",
+    "89a3b0f57f7a95a832aff040c38c5ef065545d87": ROOT / "tests/fixtures/legacy-managed-hooks-89a3b0f",
+    "44152a6de092454d28de1e37192adced0329362b": ROOT / "tests/fixtures/legacy-managed-hooks-44152a6",
+    "bfcb795f7272b1c3fb878ebea1da044ce154f722": ROOT / "tests/fixtures/legacy-managed-hooks-bfcb795",
+    "3e219067023a25db49132c427de19227ef2be12c": ROOT / "tests/fixtures/legacy-managed-hooks-3e21906",
 }
 # Releases whose bodies carry the machine-local refusal-record line.
 V0220 = "a650b2034947eba87c809b1a7c9169f489aebd24"
@@ -203,6 +206,35 @@ class CommonHooksOwnership(unittest.TestCase):
                     sample.chmod(original_mode)
                 self.assertEqual(sample.read_bytes(), original)
                 self.assertEqual(stat.S_IMODE(sample.stat().st_mode), original_mode)
+
+    def test_samples_another_git_build_wrote_bootstrap(self) -> None:
+        # A CI runner's Git writes its own SHELL_PATH and PERL_PATH into the
+        # samples of a clone it makes; the shell's Git then finds samples it
+        # did not write itself. Rewrite this checkout's samples the way such
+        # a build writes them (/bin/sh-style interpreter, /usr/bin/perl): the
+        # bootstrap still runs and leaves every sample byte for byte.
+        hooks = self.primary / ".git/hooks"
+        samples = sorted(hooks.glob("*.sample"))
+        self.assertTrue(samples, "git init wrote no samples")
+        for sample in samples:
+            first, newline, rest = sample.read_bytes().partition(b"\n")
+            interpreter = b"#!/usr/bin/perl" if first.endswith(b"/perl") else b"#!/run/current-system/sw/bin/sh"
+            rest = re.sub(rb"[^\s'\"]*/perl(?=\s)", b"/usr/bin/perl", rest)
+            sample.write_bytes(interpreter + newline + rest)
+            sample.chmod(0o755)
+        written = {sample.name: sample.read_bytes() for sample in samples}
+        repro = os.environ.get("REPROBUILD_REPRO") or shutil.which("repro")
+        if not repro:
+            self.fail("missing declared matching engine")
+        env = os.environ.copy()
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        result = subprocess.run(
+            [os.sys.executable, str(self.primary / "tools/install-canonical-hooks.py"),
+                "--bootstrap-managed", "--repro", repro], cwd=self.primary,
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual({sample.name: sample.read_bytes() for sample in samples}, written)
 
     def test_unknown_managed_body_refuses_before_writes(self) -> None:
         hook = self.primary / ".git/hooks/pre-commit"

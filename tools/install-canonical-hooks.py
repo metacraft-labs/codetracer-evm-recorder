@@ -11,6 +11,7 @@ import argparse
 import hashlib
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
@@ -103,7 +104,7 @@ def validate_prior_owned_body(body: bytes, mode: int, prek: str) -> None:
     if body not in (native_generated_body(prek), canonical_body(prek)):
         raise RuntimeError("unknown or modified owning local hook body")
 
-KNOWN_MANAGED_BODIES = {'post-checkout': 'feec42082069191dc2eb2740d5708f1c44cf3d7170b48de9f5fbc0d8eca7a3ce', 'post-checkout.repro-managed': '6913cc6bc54d91e9cff1aaa30eaa882a0799b8be9b6bb197fd452f1fa0368053', 'post-commit': 'b533792f953bb397568a4b4ea5e20ebf397f45d8b0a898cc075db2b85559e22e', 'post-commit.repro-managed': 'b608c4900db9a30094552065f2676b677a9d3c8b71d92e701144a4eb0c325791', 'post-merge': '79d322dcf1f6f06fc4d6fba69e33af3594749ae29a6050ccb01436ccb3143dfb', 'post-merge.repro-managed': '93120ba2cebde7373bc1487b322609e2fd0e819e0d12f5ea083d6a7b16f35290', 'pre-commit': 'ed360d15c9a853d02e8f342facd1a24f33dd5426d11be98bbd353f877ecd4170', 'pre-commit.repro-managed': 'b3a18a7b7b4e29038b0fcd25559da8eed06855dcbf449137c7673f6465b78db4', 'pre-push': 'bfa8b71275b79247f8719064cfd49b509345854bac754a03ea884e0682a2db5f', 'pre-push.repro-managed': '19e3de2edaf21d57e035d1b9a7c2912287d4f8cfccb891340d2561debec73a20'}
+KNOWN_MANAGED_BODIES = {'post-checkout': 'feec42082069191dc2eb2740d5708f1c44cf3d7170b48de9f5fbc0d8eca7a3ce', 'post-checkout.repro-managed': 'c14eaf23c676d6228a32d22eb7cb584e2c18f8fb4a23d221207b6344fb59b362', 'post-commit': 'b533792f953bb397568a4b4ea5e20ebf397f45d8b0a898cc075db2b85559e22e', 'post-commit.repro-managed': '5827d50afb08c7f90c72367957feaf0ef456907c1fbd028f7343daefd354522f', 'post-merge': '79d322dcf1f6f06fc4d6fba69e33af3594749ae29a6050ccb01436ccb3143dfb', 'post-merge.repro-managed': '110b21c1348e022452be847c35e75b64de35eaa0d82231aa555bc36aefd2b1e4', 'pre-commit': 'ed360d15c9a853d02e8f342facd1a24f33dd5426d11be98bbd353f877ecd4170', 'pre-commit.repro-managed': 'ed3f9242395b2a8819ed3d2e5a90e027adc2b9c5be94fb604a1898c84e4d5810', 'pre-push': 'bfa8b71275b79247f8719064cfd49b509345854bac754a03ea884e0682a2db5f', 'pre-push.repro-managed': '7d739fc091e17b7947ebf6fcc15f3474351a6bd7a61bd2fb4608db3ca88f7aeb'}
 
 
 # Previously qualified Linux-author bodies remain explicit legacy preimages, so
@@ -136,9 +137,56 @@ KNOWN_MANAGED_BODIES = {'post-checkout': 'feec42082069191dc2eb2740d5708f1c44cf3d
 #   superseded_managed_roles.
 # - 2e0c670b3a9f35e24d33a6235cc98de6d76ec3dd, release v0.2.35, measured
 #   2026-11-26 by running that package's `repro hooks ensure --vcs` in a
-#   fresh repository, as SelectedFactory does, before the selected package
-#   moved to v0.2.36. Its bodies name its own package path, so they differ
-#   from the v0.2.36 bodies in every role.
+#   fresh repository, as SelectedFactory does (the ten digests equal the
+#   KNOWN_MANAGED_BODIES this file held for it), before the selected package
+#   became the organisation pin, v0.2.36 (37a109c4).
+# - 37a109c4e1cf650e6eb79b11d9fadf6e49e64614, release v0.2.36 (contract
+#   reprobuild.managed-hook.v1.pre-commit.3bb2c13cb2d791cb), measured
+#   2026-11-29 by running that package's `repro hooks ensure --vcs` in a
+#   fresh repository, as SelectedFactory does (the ten digests equal the
+#   KNOWN_MANAGED_BODIES this file held for it), before the organisation pin
+#   moved to v0.2.38 (e6c41d0a). v0.2.38 shares the contract; its five
+#   dispatchers are unchanged and its five `.repro-managed` bodies differ
+#   only in the installing build's store path.
+# - e6c41d0ab7b5f85cb41059064320c787bc14ca6c, v0.2.38 (contract
+#   reprobuild.managed-hook.v1.pre-commit.3bb2c13cb2d791cb), measured
+#   2026-11-29 by running that package's `repro hooks ensure --vcs` in a
+#   fresh repository, as SelectedFactory does (the ten digests equal the
+#   KNOWN_MANAGED_BODIES this file held for it), before the organisation pin
+#   moved to 89a3b0f5, also v0.2.38. 89a3b0f5 shares the contract; its five
+#   dispatchers are unchanged and its five `.repro-managed` bodies differ
+#   only in the installing build's store path.
+# - 89a3b0f57f7a95a832aff040c38c5ef065545d87, v0.2.38 (contract
+#   reprobuild.managed-hook.v1.pre-commit.3bb2c13cb2d791cb), measured
+#   2026-12-01 by running that package's `repro hooks ensure --vcs` in a
+#   fresh repository, as SelectedFactory does (the ten digests equal the
+#   KNOWN_MANAGED_BODIES this file held for it), before the organisation pin
+#   moved to 44152a6d, also v0.2.38. 44152a6d shares the contract; its five
+#   dispatchers are unchanged and its five `.repro-managed` bodies differ
+#   only in the installing build's store path.
+# - 44152a6de092454d28de1e37192adced0329362b, v0.2.38 (contract
+#   reprobuild.managed-hook.v1.pre-commit.3bb2c13cb2d791cb), measured
+#   2026-12-01 by running that package's `repro hooks ensure --vcs` in a
+#   fresh repository, as SelectedFactory does (the ten digests equal the
+#   KNOWN_MANAGED_BODIES this file held for it), before the organisation pin
+#   moved to bfcb795f, also v0.2.38. bfcb795f shares the contract; its five
+#   dispatchers are unchanged and its five `.repro-managed` bodies differ
+#   only in the installing build's store path.
+# - bfcb795f7272b1c3fb878ebea1da044ce154f722, v0.2.38 (contract
+#   reprobuild.managed-hook.v1.pre-commit.3bb2c13cb2d791cb), measured
+#   2026-12-02 by running that package's `repro hooks ensure --vcs` in a
+#   fresh repository, as SelectedFactory does (the ten digests equal the
+#   KNOWN_MANAGED_BODIES this file held for it), before the organisation pin
+#   moved to 3e219067, also v0.2.38. 3e219067 shares the contract; its five
+#   dispatchers are unchanged and its five `.repro-managed` bodies differ
+#   only in the installing build's store path.
+# - 3e219067023a25db49132c427de19227ef2be12c, v0.2.38 (same contract),
+#   measured 2026-12-03 by running that package's `repro hooks ensure --vcs`
+#   in a fresh repository (the ten digests equal the KNOWN_MANAGED_BODIES
+#   this file held for it), before the organisation pin moved to
+#   7c1fa573, also v0.2.38. 7c1fa573 shares the contract; its five
+#   dispatchers are unchanged and its five `.repro-managed` bodies differ
+#   only in the installing build's store path.
 LEGACY_MANAGED_BODY_SETS = MappingProxyType({
     '76659f5730ecf698b1963c656494d2cb66eb256d': MappingProxyType({'post-checkout': '559e7ef6b042c686c97eaa0e39fb388224376d8b3c7f8d2b8014f2b72db5592c', 'post-checkout.repro-managed': '9f2984dd9a84a7c0e8fe35e27e85b3d1119439d30941641d2c52e0180fa9a67d', 'post-commit': 'd32025c9c8d3d940f0b8a4628365abd9a6f473c6285074ae75095a9d70e2d98b', 'post-commit.repro-managed': '7547f2c80dc2ede98ed08c6458995aca9ae36ada500f09af034b9fc0cda9224b', 'post-merge': 'bfbe09e064471797f5927251a76c81a4d647edc876bdc6186118b5f810ec13fd', 'post-merge.repro-managed': 'd5ef6453ef70840bbb0d2c333ccc429447d7a089701623c6db8c41e7da08f65e', 'pre-commit': '06cfcb59c42b99e9432c469f6bce7dc4fa5b0fa7c6f4f4e0548a1161233cf576', 'pre-commit.repro-managed': '598ed91d257d1d236de042e708bd239837e069b2ee6fd583cf6b2d121f294507', 'pre-push': 'f5084841c5edfe6bfdaba3ad55c142b87e4e93b725754de0af553b57709e5c29', 'pre-push.repro-managed': '642c37aca860a03ee6e7c2d0f941bf6fbdd1202c9f356c4fe68bf3ad3bfe6da6'}),
     'a650b2034947eba87c809b1a7c9169f489aebd24': MappingProxyType({'post-checkout': '559e7ef6b042c686c97eaa0e39fb388224376d8b3c7f8d2b8014f2b72db5592c', 'post-checkout.repro-managed': 'ce6e4c183d402be1bd172c9c2855c3a817f1d390f4eea9ee5cf889ad258d2ad5', 'post-commit': 'd32025c9c8d3d940f0b8a4628365abd9a6f473c6285074ae75095a9d70e2d98b', 'post-commit.repro-managed': '2099a6223344a521d4372a7f67e9418f0a91d0d3f1cd189661f73e24c4704a89', 'post-merge': 'bfbe09e064471797f5927251a76c81a4d647edc876bdc6186118b5f810ec13fd', 'post-merge.repro-managed': '95bfb444c1504e76e5ab88cfd3003463373ef554d0682a5d6f29210290f87113', 'pre-commit': '183bb091beac3d855ba679e6432341a9eacdbe4e0c7c06e9a2b605da5e86f3b1', 'pre-commit.repro-managed': '72506ba8e629bc254e05ed4cf1b30c9ec49b6647b6ecba8a693c61ab1a5e8dc4', 'pre-push': 'f5084841c5edfe6bfdaba3ad55c142b87e4e93b725754de0af553b57709e5c29', 'pre-push.repro-managed': 'ac3c25c9cf84e52c3abc157c5ec0f72bbd38116682c5f3f80fa9b0ad88926d26'}),
@@ -146,6 +194,12 @@ LEGACY_MANAGED_BODY_SETS = MappingProxyType({
     '7c670d248b936188f8aad689f32bb7e64522c5ac': MappingProxyType({'post-checkout': '0d586bca6904da189e3996ed9734d4f655d11304db4ea0a6b8118a9c66e2593c', 'post-checkout.repro-managed': 'bfb3d8e53921c764568b897b21e8d5767563e88095a4f695267675d97708fde9', 'post-commit': 'bc88bf2b421b6552301ee78a5c2c620af38776ee401dd013e5d1c2ace0bde162', 'post-commit.repro-managed': '950ca0cfdd7fc07c4874021bde0e7fd447fa9f5c40ce247d64dd2d1d45fbf1bb', 'post-merge': '02d91bab7b1ae8ceca00d6984a4ee31cf1d847ec56a7d8d88105c699a6a5723e', 'post-merge.repro-managed': '91c53c834c1c23a937127fe01c430de65378b6d2698f057eb13f5de697b63b43', 'pre-commit': 'fd71fedc2b33330d694357fad604cac2d226ce70ae3aadab9b16fd326ad25649', 'pre-commit.repro-managed': '94205bba2276e6519efeeb43ab98d6cca3d17a553acc84597eb4de0b40f723ad', 'pre-push': '199cd0913d54ad5a8da147cddda26e03d424b4381d651a6714875bd8e9d6b47f', 'pre-push.repro-managed': '6ada5591ca7aaf28d56013a17e1e2069135b0bb92383ed1177475bc732eeabee'}),
     'b9cf09b07e2c780f314c4244e4c8df7988fc2e78': MappingProxyType({'post-checkout': '0d586bca6904da189e3996ed9734d4f655d11304db4ea0a6b8118a9c66e2593c', 'post-checkout.repro-managed': 'a56ae4e3e58ac63e962ae6bcc9a00af3c694a411d239c8b2786c6ce8a86e8765', 'post-commit': 'bc88bf2b421b6552301ee78a5c2c620af38776ee401dd013e5d1c2ace0bde162', 'post-commit.repro-managed': 'b6dc876638267688972e1872035b42598c3492a06c4f4cf1ce7e9f09e4aa6781', 'post-merge': '02d91bab7b1ae8ceca00d6984a4ee31cf1d847ec56a7d8d88105c699a6a5723e', 'post-merge.repro-managed': '21e25e15b428c09aeb4373f1cfc9e4dcd7762436a7931ad4eb4f825c480bbeb0', 'pre-commit': 'fd71fedc2b33330d694357fad604cac2d226ce70ae3aadab9b16fd326ad25649', 'pre-commit.repro-managed': '1ab131c498ebb1181224718848d8c03c2f4a01bff7e23b6e025e45fb668fa509', 'pre-push': '199cd0913d54ad5a8da147cddda26e03d424b4381d651a6714875bd8e9d6b47f', 'pre-push.repro-managed': '7ac9f0df05b3b8525127b6277beac3f76832df96d6272a3ab319dc3f763a2226'}),
     '2e0c670b3a9f35e24d33a6235cc98de6d76ec3dd': MappingProxyType({'post-checkout': '227260fa10a5b20aadd68b2584749d6181785894e35d6809e92fb50a46216228', 'post-checkout.repro-managed': 'f81062dacba0d472ffbf6948089852ee27dd714428d708f8e65bcda7e8776dbb', 'post-commit': '32b5fdc0850a08149017f134c2bd0983a92de489c174912a1bc6ee0da7ce7c52', 'post-commit.repro-managed': 'af2f3a553a1372e427ba6af677628c32fbbd99ec6978f4017efefe4546a14222', 'post-merge': 'e892b6e9ee2832f1565633f9445dd93145c8d76f756c6d07741e76e51002aeec', 'post-merge.repro-managed': '7bf8e5250237de1063f9a74211f379ba5407b3b0883cda822925be0e0493c628', 'pre-commit': '279a9e0a8d118708493194cd90eaff07290a0dc713a1b87ae053ea5467753efc', 'pre-commit.repro-managed': '2f4dfb59a8e03e2bac0959951e166570f0c1ec01ebdbbf45bf65466612cfe026', 'pre-push': '689af6e522fc1e3ba3a03e4b26d2db4476f304c3b58f9078fc506d2cc62cbc7f', 'pre-push.repro-managed': '1f70c6f0ed460ec4b80cacaf194290141f63f9489d28ece491335623db170283'}),
+    '37a109c4e1cf650e6eb79b11d9fadf6e49e64614': MappingProxyType({'post-checkout': 'feec42082069191dc2eb2740d5708f1c44cf3d7170b48de9f5fbc0d8eca7a3ce', 'post-checkout.repro-managed': '6913cc6bc54d91e9cff1aaa30eaa882a0799b8be9b6bb197fd452f1fa0368053', 'post-commit': 'b533792f953bb397568a4b4ea5e20ebf397f45d8b0a898cc075db2b85559e22e', 'post-commit.repro-managed': 'b608c4900db9a30094552065f2676b677a9d3c8b71d92e701144a4eb0c325791', 'post-merge': '79d322dcf1f6f06fc4d6fba69e33af3594749ae29a6050ccb01436ccb3143dfb', 'post-merge.repro-managed': '93120ba2cebde7373bc1487b322609e2fd0e819e0d12f5ea083d6a7b16f35290', 'pre-commit': 'ed360d15c9a853d02e8f342facd1a24f33dd5426d11be98bbd353f877ecd4170', 'pre-commit.repro-managed': 'b3a18a7b7b4e29038b0fcd25559da8eed06855dcbf449137c7673f6465b78db4', 'pre-push': 'bfa8b71275b79247f8719064cfd49b509345854bac754a03ea884e0682a2db5f', 'pre-push.repro-managed': '19e3de2edaf21d57e035d1b9a7c2912287d4f8cfccb891340d2561debec73a20'}),
+    'e6c41d0ab7b5f85cb41059064320c787bc14ca6c': MappingProxyType({'post-checkout': 'feec42082069191dc2eb2740d5708f1c44cf3d7170b48de9f5fbc0d8eca7a3ce', 'post-checkout.repro-managed': 'c5660c87bb8bde0d62652e15113af5efc3d5f98a515d3661f41cfa7d6d521db6', 'post-commit': 'b533792f953bb397568a4b4ea5e20ebf397f45d8b0a898cc075db2b85559e22e', 'post-commit.repro-managed': '969354bdccb71bcd0faa25ab03e09c71dd26b7c3715fe517ef5c8200f2f78735', 'post-merge': '79d322dcf1f6f06fc4d6fba69e33af3594749ae29a6050ccb01436ccb3143dfb', 'post-merge.repro-managed': '092b406d16fc6194f2de38768fa4284d46869ade32208f1bf7ee107717eaee90', 'pre-commit': 'ed360d15c9a853d02e8f342facd1a24f33dd5426d11be98bbd353f877ecd4170', 'pre-commit.repro-managed': '7cd0b20e6e6e6cd7114ed1a683e394989eb54d8292242d446d32ba92677d75b0', 'pre-push': 'bfa8b71275b79247f8719064cfd49b509345854bac754a03ea884e0682a2db5f', 'pre-push.repro-managed': 'd7bcf397874843a5d447d7bf69bc784755bee5e825ec7d845fb7f041e8c1b171'}),
+    '89a3b0f57f7a95a832aff040c38c5ef065545d87': MappingProxyType({'post-checkout': 'feec42082069191dc2eb2740d5708f1c44cf3d7170b48de9f5fbc0d8eca7a3ce', 'post-checkout.repro-managed': '824d633c67a68dee215ba39fd5bf886b57f75d4515851d1943712699d25fc19f', 'post-commit': 'b533792f953bb397568a4b4ea5e20ebf397f45d8b0a898cc075db2b85559e22e', 'post-commit.repro-managed': 'd2e99d5bc17c303fbe2716a47a31151033f2a6637007361126e7d5c5c0fc3b4c', 'post-merge': '79d322dcf1f6f06fc4d6fba69e33af3594749ae29a6050ccb01436ccb3143dfb', 'post-merge.repro-managed': '8ee7cf8dd4ab10a5c476fb4a408be5fdedf528aa3cccbdef363d0024c80957a3', 'pre-commit': 'ed360d15c9a853d02e8f342facd1a24f33dd5426d11be98bbd353f877ecd4170', 'pre-commit.repro-managed': '93b9d170a7598bc7288df2099f9803370a2646ebf3959ca9b63e3981dbe75313', 'pre-push': 'bfa8b71275b79247f8719064cfd49b509345854bac754a03ea884e0682a2db5f', 'pre-push.repro-managed': '2bcb439264efb089b4a9f1470eebb40aa9f3f4119556b5e7df451ff542d22e18'}),
+    '44152a6de092454d28de1e37192adced0329362b': MappingProxyType({'post-checkout': 'feec42082069191dc2eb2740d5708f1c44cf3d7170b48de9f5fbc0d8eca7a3ce', 'post-checkout.repro-managed': '70e5bab495fb964615336867b1f8309970e60d0e8463e1ef49b6a7444b9ede0d', 'post-commit': 'b533792f953bb397568a4b4ea5e20ebf397f45d8b0a898cc075db2b85559e22e', 'post-commit.repro-managed': '8afe6bce1034f50bb7c098933d5f5920ae7047c47314d474fc433dbbb11a8dd6', 'post-merge': '79d322dcf1f6f06fc4d6fba69e33af3594749ae29a6050ccb01436ccb3143dfb', 'post-merge.repro-managed': '6a99805b18057d013c6e32c3e392a2a18e5bdf254b7f382986bee0ecdc1660eb', 'pre-commit': 'ed360d15c9a853d02e8f342facd1a24f33dd5426d11be98bbd353f877ecd4170', 'pre-commit.repro-managed': 'e25a2e32ff911d88c170d68d48437979cac0b39e2edd22ae22105cce20387bda', 'pre-push': 'bfa8b71275b79247f8719064cfd49b509345854bac754a03ea884e0682a2db5f', 'pre-push.repro-managed': '21276d92425ac4dea4ffa2d4f249c0b6297c9041772d52ebd2484e29db4f7e40'}),
+    'bfcb795f7272b1c3fb878ebea1da044ce154f722': MappingProxyType({'post-checkout': 'feec42082069191dc2eb2740d5708f1c44cf3d7170b48de9f5fbc0d8eca7a3ce', 'post-checkout.repro-managed': '8d98e717e18210ecc129798bef15294ef0ccaa0123be9e892d56b3e6e1fda66f', 'post-commit': 'b533792f953bb397568a4b4ea5e20ebf397f45d8b0a898cc075db2b85559e22e', 'post-commit.repro-managed': 'a0425bd81beccb837e5d062d6e2e0a90228836c24d9a0f7db3910b8742f01b66', 'post-merge': '79d322dcf1f6f06fc4d6fba69e33af3594749ae29a6050ccb01436ccb3143dfb', 'post-merge.repro-managed': '0d5583130d8500a34bc9ec4a11d38ebd8899ea4eb7300a580949af1c4458d38c', 'pre-commit': 'ed360d15c9a853d02e8f342facd1a24f33dd5426d11be98bbd353f877ecd4170', 'pre-commit.repro-managed': '18cf9b295033c132aaa6ec9fe95a5fa3da5ef806de297290e6215d86d9774fbd', 'pre-push': 'bfa8b71275b79247f8719064cfd49b509345854bac754a03ea884e0682a2db5f', 'pre-push.repro-managed': '9e95057bee1a056ec79e5ed4fe7caa06344f616f7732623d91e91a3cb239f6a4'}),
+    '3e219067023a25db49132c427de19227ef2be12c': MappingProxyType({'post-checkout': 'feec42082069191dc2eb2740d5708f1c44cf3d7170b48de9f5fbc0d8eca7a3ce', 'post-checkout.repro-managed': '242208cbf0a438ff3a768c2781ff405d0c8f03e2e91002277c6f014110b48c5a', 'post-commit': 'b533792f953bb397568a4b4ea5e20ebf397f45d8b0a898cc075db2b85559e22e', 'post-commit.repro-managed': '8b7ac3053dbf74da2fedaa2cf0779ca51b8ad6a4b27622964bc387689540a708', 'post-merge': '79d322dcf1f6f06fc4d6fba69e33af3594749ae29a6050ccb01436ccb3143dfb', 'post-merge.repro-managed': '70afe0412bd97b57422bc6e4e7bde1889f48f31f5288150978bff37b8fe400d8', 'pre-commit': 'ed360d15c9a853d02e8f342facd1a24f33dd5426d11be98bbd353f877ecd4170', 'pre-commit.repro-managed': 'f2ab8fc444e92bb7c6e7954a5feab1f717097ce5db1c99efbc5d075efe8ca14c', 'pre-push': 'bfa8b71275b79247f8719064cfd49b509345854bac754a03ea884e0682a2db5f', 'pre-push.repro-managed': '9016b547683bc0342230917fbf38f5785bc22154d032fa450da8ffc52f2bf6ac'}),
 })
 # Role name -> every admitted legacy digest for that role.
 LEGACY_MANAGED_BODIES = MappingProxyType({
@@ -288,6 +342,85 @@ KNOWN_GIT_PRE_PUSH_SAMPLE_BODIES = {
 
 KNOWN_GIT_SAMPLES = {'applypatch-msg.sample': ['37ca5da86ab699db4572609ab0fb2d2d072dd254f4d3b5d56c21193ba44eccce', 'eff2c3264abcf88b09cbcd9fdf9e3770c01d2c0932b698f3f2bd5fc50bb8812f'], 'commit-msg.sample': ['2c1bb732a515631875c2b4bb54311077e8028c4efca3ebe596133932fa520340', '3a75e6e4575b274a47d898b2e63de06fceecd125e510231eb1bd84110fd081b1'], 'fsmonitor-watchman.sample': ['3ee619bc7217025d5a9c92785c3e9fd313bedaeb981c4f79f1f1fb802b80fdbf', '6512786c6b67dc73acfb070cc7597c2d09940afaaddcc2ea45b7d39e6f510ab7'], 'post-update.sample': ['f02167601f61d3a7f2725e94c790cf0f56c729bd63d96e0cbbcadca05a33502b', 'f8192e86efc5a8130e7f5cbdd9122872a29880da5cfff51378478080622da332'], 'pre-applypatch.sample': ['cd92ca930f95859f23a676b64bd8e0159519efba814b40f8be01bb523b858494', 'dab0584577cc1f1425637051b252911787dda69ebe77bb5baa09cf5c6eefa5eb'], 'pre-commit.sample': ['338daa45efd853599a97e0c84d0feb5863797ccb8b85572e92d10d8461269ab6', '8648b08f9877b0099aec8d90b92df1b9a292c067744a8964ceb747668e9fbc90'], 'pre-merge-commit.sample': ['474c16b6e8b61c7f590fdb67374b8ceb37b58025897b7e9469a6420f183715d1', '52ce5ef56a85753cb2891c2f1274cd14a287e8ba6e47f1cd4f0e67991238e662'], 'pre-push.sample': ['212424610fb7562dfc6274e127946f529de19bf0c73744860be2c55247925668', 'f35ff977f07f76b61e0ebc047bf500793d22d95fbcf86c6ab95561b6ba339bc8'], 'pre-rebase.sample': ['285f0a7d7d24b6afab04d3bed7513d109604bb4702c995ea23e9018f5c9c5bcf', '48aa7f470363e8ac81bc7707f7b935044f17e37c430a64008ef9ca6760035eb3'], 'pre-receive.sample': ['1289c1d78d0ad7630cf7ea9f19e8e9f991a8d1565116beaf38e169ae946c099f', 'a6a6547077617556bd6a5729575ec0f003c80cac264439968c459c74d00b0020'], 'prepare-commit-msg.sample': ['1704a1edd6fae6c84dda7bbe1b5b1d0f61a860439d7b58e2659f61b7ba6f3418', '880a38d177f8143b5c062ca476ef34f4967c58121251e4648a3e9ec9629f6803'], 'push-to-checkout.sample': ['0ac671c7451352f26be3caabab354fad20bdcc2d2bf7edf026fd0655176a8728', '87760462f0a17b21b294e5a8a34e8d64699af0bd41c91940e2fa6b5251757348'], 'sendemail-validate.sample': ['3e63147e70eee60bb9cf57adafb5ba219cc9e6609ee334d294729658e9b14822', 'a6b824290d15ffe0dbdb4cc856d86ac541ae300cb86b7b183df6a6ca2d35065c'], 'update.sample': ['8b72d6efcbeb4cf670120f40a940ef06b716e8befe4801ede61042bb18738156', 'd8e942bf3c04c29bf6b5ec3f72cc7ea640dcf600e0e8bed97cb71be5500c43e3']}
 
+# A sample's bytes depend on the Git BUILD that wrote it, not only on its
+# release: Git's Makefile writes the build's SHELL_PATH into the interpreter
+# line and its PERL_PATH where the template says @PERL_PATH@. So a clone made
+# by a runner's Git (another Nix store path, or /bin/sh and /usr/bin/perl)
+# carries samples that match none of the exact digests above, although nobody
+# modified them, and they refused the dev shell on the CI runners (codetracer
+# run 45822112077: "modified pre-push hook body or mode: pre-push.sample").
+# A sample is therefore also genuine when, with those two substitutions undone,
+# it is a template of a Git release: the digests below are of the upstream
+# templates/hooks/<name> of v2.48.0 to v2.56.1, normalised the same way. Any
+# other change to a sample's text still refuses.
+_PERL_PATH = re.compile(rb"[^\s'\"]*/perl(?=\s)")
+
+
+def normalized_sample_digest(body: bytes) -> str:
+    """The digest of a sample with the build's interpreter and perl undone."""
+    first, newline, rest = body.partition(b"\n")
+    if first.startswith(b"#!"):
+        first = b"#!"
+    rest = _PERL_PATH.sub(b"@PERL_PATH@", rest)
+    return hashlib.sha256(first + newline + rest).hexdigest()
+
+
+GIT_SAMPLE_TEMPLATE_DIGESTS = {
+    'applypatch-msg.sample': frozenset({
+        'd0803308443f297908dd6c80bd516d5523e76a81ee21d9fc93b56c5e1bb478c9',
+    }),
+    'commit-msg.sample': frozenset({
+        'cdef5b3d7adba05de97120a2c10a92eecd121fa4706e9818ee93ab8f89cf559b',
+        'ec8dc0cc7cf33888eb171796281cfccfd5edff57cf735245cf3480f723e48fde',
+    }),
+    'fsmonitor-watchman.sample': frozenset({
+        '0855f9391e463e073b42a58ca101bda847201ea4d4c1910b2b033b344c2fc51f',
+        '0fd93cbbf79bc785f4164685e8c305258ce0b4455180bbd2841b9e04a4a036f9',
+    }),
+    'post-update.sample': frozenset({
+        '31478be220efe000db57de15480c3a249cfdfbbfb53fea30af50639e448b8e94',
+    }),
+    'pre-applypatch.sample': frozenset({
+        'aee50b33463a7d9572ffce630ca60fb7c9337c461802afe72d6a5efaefc7bafb',
+    }),
+    'pre-commit.sample': frozenset({
+        'be104aca74e52d4989833cff7a11a4d1e19b4ca982462a0e9202af42204b5936',
+    }),
+    'pre-merge-commit.sample': frozenset({
+        'be68f457a8e877541227dd6caa48bd694971ef1c41beecf385790a21a8f4d83d',
+    }),
+    'pre-push.sample': frozenset({
+        '01a9f0a564b3815dc1b0460408457fd565d20b3082a346a728f9fad4b71e6e28',
+    }),
+    'pre-rebase.sample': frozenset({
+        '90e828974599563d1cdca9335c3bd3295d10dea814a1968367dbc3d31eca5309',
+    }),
+    'pre-receive.sample': frozenset({
+        '46d6ef589df32f73f25493177472ac1ec743aa55c50ae4955fdbefc0b21073a4',
+    }),
+    'prepare-commit-msg.sample': frozenset({
+        '784dc61cc33464db6b54290a4de710bd4bea15d47454c5743c67ef582d2221bf',
+    }),
+    'push-to-checkout.sample': frozenset({
+        '2ac5a8af259bb3e8d3594fce206fa4244d752d8228109d76d8c843d8c5550d47',
+    }),
+    'sendemail-validate.sample': frozenset({
+        'e06b500ca4b4fba4af22e8550307905ddd319d5bbe5199f1c38050555c20d77e',
+    }),
+    'update.sample': frozenset({
+        'b31202d9ebca1e943392b9563446f50b08deeaa22b4390753a2fba0198537f02',
+    }),
+}
+
+
+def genuine_git_sample(name: str, body: bytes, exact: "set[str] | list[str] | frozenset[str]") -> bool:
+    """Whether `body` is Git's own `name`: one of the exact digests, or a Git
+    release's template as some Git build wrote it."""
+    if hashlib.sha256(body).hexdigest() in exact:
+        return True
+    return normalized_sample_digest(body) in GIT_SAMPLE_TEMPLATE_DIGESTS.get(name, frozenset())
+
+
 def complete_hook_inventory(hooks: Path, prek: str, factory: SelectedFactory | None = None,
                             root: Path | None = None) -> dict[str, tuple[bytes, int]]:
     if factory is not None:
@@ -311,7 +444,7 @@ def complete_hook_inventory(hooks: Path, prek: str, factory: SelectedFactory | N
         if path.name == "pre-commit":
             allowed = allowed or body in (native_generated_body(prek), canonical_body(prek))
         if path.name in KNOWN_GIT_SAMPLES:
-            allowed = digest in KNOWN_GIT_SAMPLES[path.name] or (
+            allowed = genuine_git_sample(path.name, body, KNOWN_GIT_SAMPLES[path.name]) or (
                 factory is not None and factory.samples.get(path.name) == (body, mode)
             )
         if path.name in ("pre-commit.repro-local", "pre-push.repro-local"):
@@ -353,7 +486,7 @@ def pre_push_inventory(
         mode = stat.S_IMODE(metadata.st_mode)
         digest = hashlib.sha256(body).hexdigest()
         if sample:
-            qualified_body = digest in KNOWN_GIT_PRE_PUSH_SAMPLE_BODIES or (
+            qualified_body = genuine_git_sample(path.name, body, KNOWN_GIT_PRE_PUSH_SAMPLE_BODIES) or (
                 factory is not None and factory.samples.get(path.name) == (body, mode))
         elif path.name == "pre-push.repro-local":
             qualified_body = False

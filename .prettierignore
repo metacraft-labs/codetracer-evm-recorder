@@ -2,8 +2,7 @@
 tests/fixtures/nix-derivation-show/
 # Genuine managed hook bodies captured from the reprobuild 76659f, v0.2.20
 # (a650b20), v0.2.23 (9dbf4e7), v0.2.24 (7c670d2), v0.2.26 (b9cf09b) and
-# v0.2.35 (2e0c670) packages; the ownership test pins each one to its legacy
-# hash, byte for byte.
+# v0.2.35 (2e0c670) packages; the ownership test pins each one to its legacy hash, byte for byte.
 tests/fixtures/legacy-managed-hooks-76659f/
 tests/fixtures/legacy-managed-hooks-a650b20/
 tests/fixtures/legacy-managed-hooks-9dbf4e7/
