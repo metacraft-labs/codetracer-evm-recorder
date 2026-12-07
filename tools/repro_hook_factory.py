@@ -138,6 +138,33 @@ from types import MappingProxyType
 #   are still refused by this build. narHash recomputed with `nix flake
 #   metadata`; the module digest with `git show
 #   <rev>:libs/repro_cli_support/src/repro_cli_support.nim | sha256sum`.
+# - f4029128638e6016995b8da1f9ec25810c4eaf15, v0.2.38: reviewed 2026-12-07 by
+#   the ct-review agent (an automated agent review, not a human one), which
+#   read `git diff 966f1503 f4029128` of the module (+1127/-134, 102
+#   commits in the range, 26 of them touching it), in two steps through
+#   d525c28b and a3a46136, which were reviewed and not pinned. The hook
+#   contract and body generator are unchanged; POSIX bodies differ from
+#   966f1503's only in the store path. At hook time:
+#   - the managed hooks are never written or chmodded through a link, and a
+#     core.hooksPath inside the work tree reached through one is refused
+#     (f50808e022, 501cf1112c);
+#   - a plain ensure, and the hooks' own self-heal, migrate a body whose
+#     contract token an earlier release generated (`migrated-older-body`,
+#     829f257d3). The release records it trusts are compiled in from
+#     libs/repro_cli_support/src/repro_cli_support/managed_hook_release_
+#     contracts.txt, which the narHash covers and source_sha does not. A
+#     token no release recorded is still refused;
+#   - the pre-push gate is stricter about lock edges (b8bd8f5ef6), judges a
+#     project's siblings against that project's own pins (c4b3f27b4), and
+#     refuses a member of a workspace recording no projects (963f87c74);
+#   - an inherited REPRO_PUBLIC_CLI_PATH is no longer baked into hook
+#     bodies (6d2c9de659), and withheld source roots are removed from
+#     actions rather than blanked (b2b0c9a7e).
+#   The lock-update, revision and clone attacks of the 7c1fa573 review are
+#   still refused by this build, and so are a committed hooks-directory
+#   link and a managed body slot that is a link. narHash recomputed with
+#   `nix flake metadata`; the module digest with `git show
+#   <rev>:libs/repro_cli_support/src/repro_cli_support.nim | sha256sum`.
 PINS_INPUT = 'metacraft-github-actions'
 REVIEWED = MappingProxyType({
     '37a109c4e1cf650e6eb79b11d9fadf6e49e64614': MappingProxyType({
@@ -171,6 +198,10 @@ REVIEWED = MappingProxyType({
     '966f1503976a41df11c0e693142eb0e971e43058': MappingProxyType({
         'narHash': 'sha256-gqdCO+IOvDlAtjZdagYf1pTF8Lx/bnRqhkZS8t+fDBc=',
         'source_sha': '39b7f5f85b8fb2fa6343ec6ed846026c8b9dd195777202dd5cbdc955cc442f22',
+    }),
+    'f4029128638e6016995b8da1f9ec25810c4eaf15': MappingProxyType({
+        'narHash': 'sha256-Wk5iV7nBYUlH2RDNimg+vEXXWmIfecHSbDhfIYLVI1w=',
+        'source_sha': 'bc04261d266836a6260f642d89d01783d010f14fc15ddd5d354d614872bcaf4a',
     }),
 })
 HOOKS = ('pre-commit', 'pre-push', 'post-commit', 'post-checkout', 'post-merge')

@@ -9,24 +9,27 @@ package actually wrote, kept byte for byte under
 tests/fixtures/legacy-managed-hooks-<revision>/: reprobuild 76659f,
 reprobuild v0.2.20 (a650b20), v0.2.23 (9dbf4e7), v0.2.24 (7c670d2),
 v0.2.26 (b9cf09b), v0.2.35 (2e0c670), v0.2.36 (37a109c) and v0.2.38
-(e6c41d0, 89a3b0f, 44152a6, bfcb795, 3e21906 and 7c1fa57). They are captured output, not a mock: none of these
+(e6c41d0, 89a3b0f, 44152a6, bfcb795, 3e21906, 7c1fa57, 966f150 and d525c28). They are captured output, not a mock: none of these
 packages is part of the declared shell, and each fixture must hash to its
 role's entry in that revision's set in the installer's
 LEGACY_MANAGED_BODY_SETS before it is used, so a drifted fixture fails the
 test instead of being admitted. The v0.2.20,
-v0.2.23, v0.2.24, v0.2.26, v0.2.35, v0.2.36 and v0.2.38 (e6c41d0, 89a3b0f, 44152a6, bfcb795, 3e21906, 7c1fa57) fixtures are the factory bodies (refusal-record
+v0.2.23, v0.2.24, v0.2.26, v0.2.35, v0.2.36 and v0.2.38 (e6c41d0, 89a3b0f, 44152a6, bfcb795, 3e21906, 7c1fa57, 966f150, d525c28) fixtures are the factory bodies (refusal-record
 directory `''`); the workspace cases bake into them the value the real
 current engine wrote for the same checkout, as an ensure run of that release
 there would have.
 
-The selected package (the organisation pin, v0.2.38 at 966f1503) carries reprobuild
-4c49e746a6, so a plain `repro hooks ensure --vcs` refuses the bodies of every
-older release whose contract differs (`refused-foreign-contract`; v0.2.35,
-v0.2.36 and v0.2.38 at e6c41d0, 89a3b0f5, 44152a6d, bfcb795f, 3e219067 and 7c1fa573 share its contract). The migration cases therefore prove that the
-installer re-anchors deliberately, and only bodies of a known older set:
-`test_plain_ensure_refuses_legacy_bodies` holds the refusal itself, against
-the real engine, so the migrations cannot pass by the engine having stopped
-refusing.
+The selected package (the organisation pin, v0.2.38 at f4029128) carries reprobuild
+4c49e746a6 and 829f257d3. A plain `repro hooks ensure --vcs` migrates the
+bodies of an older release whose contract token a release recorded
+(`migrated-older-body`), and refuses a token no release recorded
+(`refused-foreign-contract`; v0.2.35, v0.2.36 and v0.2.38 at e6c41d0,
+89a3b0f5, 44152a6d, bfcb795f, 3e219067, 7c1fa573, 966f1503 and d525c28b
+share its contract). The installer still admits only bodies of a known set
+and re-anchors those deliberately. `test_plain_ensure_migrates_recorded_
+release_bodies` and `test_plain_ensure_refuses_bodies_of_no_recorded_release`
+hold the engine's two behaviours against the real engine, so the
+installer's own refusal is not the only check on an unknown body.
 """
 from __future__ import annotations
 import importlib.util
@@ -56,6 +59,8 @@ LEGACY_FIXTURES = {
     "bfcb795f7272b1c3fb878ebea1da044ce154f722": ROOT / "tests/fixtures/legacy-managed-hooks-bfcb795",
     "3e219067023a25db49132c427de19227ef2be12c": ROOT / "tests/fixtures/legacy-managed-hooks-3e21906",
     "7c1fa573fbc9349c979669fb8c20e5d6ca071cc5": ROOT / "tests/fixtures/legacy-managed-hooks-7c1fa57",
+    "966f1503976a41df11c0e693142eb0e971e43058": ROOT / "tests/fixtures/legacy-managed-hooks-966f150",
+    "d525c28bd5422b41ab669c34ce90ec506b563d38": ROOT / "tests/fixtures/legacy-managed-hooks-d525c28",
 }
 # Releases whose bodies carry the machine-local refusal-record line.
 V0220 = "a650b2034947eba87c809b1a7c9169f489aebd24"
@@ -507,21 +512,57 @@ class CommonHooksOwnership(unittest.TestCase):
     def test_v0235_body_with_foreign_value_refuses(self) -> None:
         self.assert_release_body_with_foreign_value_refuses(V0235)
 
-    # --- Re-anchoring (reprobuild 4c49e746a6, `refused-foreign-contract`). ---
+    # --- Engine migration (reprobuild 829f257d3, `migrated-older-body`) and
+    # re-anchoring (4c49e746a6, `refused-foreign-contract`). ---
 
-    def test_plain_ensure_refuses_legacy_bodies(self) -> None:
-        # The condition every migration case depends on: the selected engine's
-        # plain ensure leaves an older build's bodies untouched and fails. If
-        # this stops holding, the re-anchor below is no longer what migrates.
+    def selected_engine(self) -> str:
         repro = os.environ.get("REPROBUILD_REPRO") or shutil.which("repro")
         if not repro:
             self.fail("missing declared matching engine")
+        return repro
+
+    def test_plain_ensure_migrates_recorded_release_bodies(self) -> None:
+        # The selected engine's plain ensure replaces the bodies of an earlier
+        # release whose contract tokens its compiled-in release records hold
+        # (v0.2.26's are), with no --re-anchor, and leaves exactly the current
+        # bodies.
         self.install_legacy_bodies(V0226)
+        result = subprocess.run(
+            [self.selected_engine(), "hooks", "ensure", "--vcs", "."],
+            cwd=self.primary,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("migrated-older-body", result.stdout + result.stderr)
+        self.current_values()
+
+    def test_plain_ensure_refuses_bodies_of_no_recorded_release(self) -> None:
+        # The refusal the installer's own check backs up: a body demanding a
+        # token no release recorded (a different, possibly newer build) is left
+        # untouched by a plain ensure, which fails. If this stops holding, an
+        # unknown body is guarded by the installer alone.
+        self.install_legacy_bodies(V0226)
+        hooks = self.primary / ".git/hooks"
+        for target in sorted(hooks.glob("*.repro-managed")):
+            body = target.read_bytes()
+            foreign = re.sub(
+                rb"(reprobuild\.managed-hook\.v1\.[a-z-]+\.)[0-9a-f]{16}",
+                rb"\g<1>0123456789abcdef",
+                body,
+            )
+            self.assertNotEqual(foreign, body, target.name)
+            target.write_bytes(foreign)
         before = self.inventory()
-        result = subprocess.run([repro, "hooks", "ensure", "--vcs", "."], cwd=self.primary,
-                                capture_output=True, text=True)
+        result = subprocess.run(
+            [self.selected_engine(), "hooks", "ensure", "--vcs", "."],
+            cwd=self.primary,
+            capture_output=True,
+            text=True,
+        )
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("refused-foreign-contract", result.stdout + result.stderr)
+        self.assertNotIn("migrated-older-body", result.stdout + result.stderr)
         self.assertEqual(self.inventory(), before)
 
     def test_reanchor_is_chosen_only_for_known_older_bodies(self) -> None:
