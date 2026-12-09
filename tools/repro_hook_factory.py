@@ -165,6 +165,27 @@ from types import MappingProxyType
 #   link and a managed body slot that is a link. narHash recomputed with
 #   `nix flake metadata`; the module digest with `git show
 #   <rev>:libs/repro_cli_support/src/repro_cli_support.nim | sha256sum`.
+# - 988974bf740dde6612312a72fcc62b3e6a97b764, v0.2.38: reviewed 2026-12-09 by
+#   the ct-review agent (an automated agent review, not a human one), which
+#   read `git diff f4029128 988974bf` of the module (+1055/-145, 41
+#   commits in the range, 11 of them touching it), in two steps through
+#   630863ad, which was reviewed and not pinned (630863ad..988974bf only
+#   names four path literals as constants of the same value), and the
+#   new committed_lock_self_pin.nim it calls. The hook contract and body
+#   generator are unchanged; POSIX bodies differ from f4029128's only in
+#   the store path. At hook time the pre-push gate now refuses a
+#   committed repro.lock whose self entry is not an ancestor of the pushed
+#   commit (2c9834334). It asks git only locally (no lazy fetch, no
+#   protocol), validates every revision as a full object id, passes each
+#   value as its own argument after `--end-of-options`, and only reads.
+#   The largest change, lock-pinned producers realised once per host under
+#   the store (8511cecf3), runs at build time; it keeps the name and
+#   revision validation and the containment check of the old cache path.
+#   The lock-update, revision and clone attacks of the 7c1fa573 review are
+#   still refused by this build, and so are a committed hooks-directory
+#   link and a managed body slot that is a link. narHash recomputed with
+#   `nix flake metadata`; the module digest with `git show
+#   <rev>:libs/repro_cli_support/src/repro_cli_support.nim | sha256sum`.
 PINS_INPUT = 'metacraft-github-actions'
 REVIEWED = MappingProxyType({
     '37a109c4e1cf650e6eb79b11d9fadf6e49e64614': MappingProxyType({
@@ -202,6 +223,10 @@ REVIEWED = MappingProxyType({
     'f4029128638e6016995b8da1f9ec25810c4eaf15': MappingProxyType({
         'narHash': 'sha256-Wk5iV7nBYUlH2RDNimg+vEXXWmIfecHSbDhfIYLVI1w=',
         'source_sha': 'bc04261d266836a6260f642d89d01783d010f14fc15ddd5d354d614872bcaf4a',
+    }),
+    '988974bf740dde6612312a72fcc62b3e6a97b764': MappingProxyType({
+        'narHash': 'sha256-GqhuFOCzuH7T6B3zDx7/J0t2K74Tn+f0dnPwx+Uieyw=',
+        'source_sha': '96db48ecf8a4859db7802c90271ad7ab532144b11d61f531bf90009b9009feae',
     }),
 })
 HOOKS = ('pre-commit', 'pre-push', 'post-commit', 'post-checkout', 'post-merge')
