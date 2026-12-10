@@ -33,14 +33,10 @@ SPEC.loader.exec_module(FACTORY)
 
 FIXTURES = ROOT / "tests/fixtures/nix-derivation-show"
 DRV = Path("/nix/store/65vywkryknxdjvp3xipy47ykz303y5my-reprobuild-0.2.5.drv")
-VERSIONS = (
-    "2.28.5",
-    "2.31.5",
-    "2.32.6",
-    "2.33pre20251107_479b6b73",
-    "2.34.7",
-    "2.35pre20260504_53ab7375",
-)
+# Every captured output, so a capture added to the directory is covered here too.
+VERSIONS = tuple(sorted(p.name[len("nix-") : -len(".json")] for p in FIXTURES.glob("nix-*.json")))
+if not VERSIONS:
+    raise RuntimeError("no captured `nix derivation show` outputs in " + str(FIXTURES))
 
 
 def capture_text(version: str) -> str:
