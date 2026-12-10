@@ -416,6 +416,33 @@ def derivation_schema(body, enveloped):
         + '; supported are the legacy (Nix <= 2.31), v3 (Nix 2.32) and v4 (Nix >= 2.33) schemas')
 
 
+class _Members(list):
+    """The (name, value) members of one decoded JSON object, in document order."""
+
+
+def _refuse_repeated_members(value, path):
+    if isinstance(value, _Members):
+        members = {}
+        for name, member in value:
+            if name in members:
+                raise RuntimeError('package constructor JSON repeats member ' + json.dumps(name) + ' in object ' + path)
+            members[name] = _refuse_repeated_members(member, path + '[' + json.dumps(name) + ']')
+        return members
+    if isinstance(value, list):
+        return [_refuse_repeated_members(item, path + '[' + str(index) + ']') for index, item in enumerate(value)]
+    return value
+
+
+def decode_derivation_show(text):
+    """Decode the stdout of `nix derivation show`, refusing a repeated member name.
+
+    json.loads keeps only the last of two members with one name, so the shape
+    checks of selected_derivation_body would never see the first one. Refuse
+    the repetition at every nesting level, before any key set is compared,
+    naming the member and the path of the object that repeats it."""
+    return _refuse_repeated_members(json.loads(text, object_pairs_hook=_Members), '$')
+
+
 def selected_derivation_body(decoded, drv):
     """Return the body of the one derivation `nix derivation show <drv>` printed.
 
@@ -543,9 +570,9 @@ class SelectedFactory:
         elif not valid_deriver_path:
             raise RuntimeError('selected complete package has no actual immutable constructor authority: ' + repr({'package': str(package), 'source': str(source), 'deriver': deriver_value}))
         self.principals[str(drv)] = principal(drv)
-        decoded = json.loads(terminal([str(nix), 'derivation', 'show', str(drv)], owner, self.env))
+        printed = terminal([str(nix), 'derivation', 'show', str(drv)], owner, self.env)
         try:
-            body = selected_derivation_body(decoded, drv)
+            body = selected_derivation_body(decode_derivation_show(printed), drv)
         except RuntimeError as error:
             # `nix` comes from the entering environment's PATH, so say which one.
             raise RuntimeError(str(error) + ' (printed by ' + str(nix) + ')') from error
