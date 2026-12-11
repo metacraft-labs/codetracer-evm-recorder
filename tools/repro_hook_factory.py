@@ -186,6 +186,57 @@ from types import MappingProxyType
 #   link and a managed body slot that is a link. narHash recomputed with
 #   `nix flake metadata`; the module digest with `git show
 #   <rev>:libs/repro_cli_support/src/repro_cli_support.nim | sha256sum`.
+# - 2075be954a7872f4a9edea8f3e150e6837586170, v0.2.38: reviewed 2026-12-10 by
+#   the ct-review agent (an automated agent review, not a human one), which
+#   read `git diff 988974bf 2075be95` of the module (+339/-61, 6 commits).
+#   The hook contracts are unchanged. Two changes act at hook time:
+#   - 4eed1f123: each dispatcher names itself in REPRO_HOOK_DISPATCHING
+#     (`<hooks dir>/<hook>`, matched as a quoted literal) when it runs its
+#     chained hook, and a dispatcher that finds its own name there does
+#     not run that hook again; a chained hook that execs `pre-commit`/
+#     `prek hook-impl` counts as a framework shim. This bounds the
+#     re-entry loop of 2026-12-09. The five dispatchers change by this
+#     alone; the `.repro-managed` bodies differ from 988974bf's only in
+#     the store path.
+#   - 6ee69a077: the pre-push gate refuses (exit 2) from a root that a
+#     repro-workspace.toml claims but whose manifests are not resolved,
+#     where it used to pass as a no-op. It only adds a refusal.
+#   The rest runs at build time (lock-pinned catalog git inheriting
+#   with the repository bindings and loader controls unset by name,
+#   a508543d6 producer admission, `repro stats --fleet`). The
+#   lock-update, revision and clone attacks of the 7c1fa573 review are
+#   still refused by this build, and so are a committed hooks-directory
+#   link and a managed body slot that is a link. narHash recomputed with
+#   `nix flake metadata`; the module digest with `git show
+#   <rev>:libs/repro_cli_support/src/repro_cli_support.nim | sha256sum`.
+# - 7925def1228c7e617739424128fcfb6afc125a5f, v0.2.38: reviewed 2026-12-11 by
+#   the ct-review agent (an automated agent review, not a human one), which
+#   read `git diff 2075be95 7925def1` of the module (+216/-36, 3 commits;
+#   the library +342/-58 with infra.nim and the CLI help). The hook
+#   contracts and the five dispatchers are unchanged; the `.repro-managed`
+#   bodies differ from 2075be95's only in the store path. At hook time:
+#   - bcd8ad3ea: a plain `hooks ensure`, and the hooks' self-heal, keep
+#     the build a managed body names as its installing build when that
+#     build is another, still executable, and still services the same
+#     contract (probed by running it); the body is re-rendered with that
+#     build baked and the outcome is `kept-installing-build`. Only
+#     `--re-anchor` moves the anchor, so hooks written by an earlier pin
+#     stay on it until then. The probe runs a path the body already
+#     runs on every fire, so it crosses no new trust boundary.
+#   - 818ec327a: the pre-push gate reads `.github/sibling-repos` as
+#     clone-siblings does (a trailing `# comment` is not part of the
+#     ref); the ref is still validated as before.
+#   It also moves io-mon 5693a90f -> b6b4b79f, which every monitored
+#   action the gate runs sees through the shim: the Linux shim no longer
+#   exports the Nim runtime (NimMain and two more), a monitored host
+#   takes the shim's terminating-signal handlers for the default, a host
+#   with no dependency set drops an inherited REPRO_MONITOR_DEP_SHM, and
+#   Windows enforces the capture budget. The lock-update, revision and
+#   clone attacks, a committed hooks-directory link, a managed body slot
+#   that is a link and the dispatcher re-entry loop are still refused or
+#   bounded by this build. narHash recomputed with `nix flake prefetch`;
+#   the module digest with `git show
+#   <rev>:libs/repro_cli_support/src/repro_cli_support.nim | sha256sum`.
 PINS_INPUT = 'metacraft-github-actions'
 REVIEWED = MappingProxyType({
     '37a109c4e1cf650e6eb79b11d9fadf6e49e64614': MappingProxyType({
@@ -227,6 +278,14 @@ REVIEWED = MappingProxyType({
     '988974bf740dde6612312a72fcc62b3e6a97b764': MappingProxyType({
         'narHash': 'sha256-GqhuFOCzuH7T6B3zDx7/J0t2K74Tn+f0dnPwx+Uieyw=',
         'source_sha': '96db48ecf8a4859db7802c90271ad7ab532144b11d61f531bf90009b9009feae',
+    }),
+    '2075be954a7872f4a9edea8f3e150e6837586170': MappingProxyType({
+        'narHash': 'sha256-mkqW6IOS6ip1BJcP3z3n+yjnHyI7XLxQBY7ExTsFIZ0=',
+        'source_sha': 'b86a769aef71d41fa22594cbbe2b6333ff7ffdc9019fe34e4212e5a65362fb9e',
+    }),
+    '7925def1228c7e617739424128fcfb6afc125a5f': MappingProxyType({
+        'narHash': 'sha256-uGsSOqw4iBTRsbn/tTquYm4kLOGY61LQGWZZ+gMpEAo=',
+        'source_sha': '5699c51cbd32f9ee2ed69ab60c5fb3ee5ef079914dffd7b45beb55fcc7dca6c6',
     }),
 })
 HOOKS = ('pre-commit', 'pre-push', 'post-commit', 'post-checkout', 'post-merge')
