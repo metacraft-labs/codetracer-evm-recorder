@@ -209,6 +209,34 @@ from types import MappingProxyType
 #   link and a managed body slot that is a link. narHash recomputed with
 #   `nix flake metadata`; the module digest with `git show
 #   <rev>:libs/repro_cli_support/src/repro_cli_support.nim | sha256sum`.
+# - 7925def1228c7e617739424128fcfb6afc125a5f, v0.2.38: reviewed 2026-12-11 by
+#   the ct-review agent (an automated agent review, not a human one), which
+#   read `git diff 2075be95 7925def1` of the module (+216/-36, 3 commits;
+#   the library +342/-58 with infra.nim and the CLI help). The hook
+#   contracts and the five dispatchers are unchanged; the `.repro-managed`
+#   bodies differ from 2075be95's only in the store path. At hook time:
+#   - bcd8ad3ea: a plain `hooks ensure`, and the hooks' self-heal, keep
+#     the build a managed body names as its installing build when that
+#     build is another, still executable, and still services the same
+#     contract (probed by running it); the body is re-rendered with that
+#     build baked and the outcome is `kept-installing-build`. Only
+#     `--re-anchor` moves the anchor, so hooks written by an earlier pin
+#     stay on it until then. The probe runs a path the body already
+#     runs on every fire, so it crosses no new trust boundary.
+#   - 818ec327a: the pre-push gate reads `.github/sibling-repos` as
+#     clone-siblings does (a trailing `# comment` is not part of the
+#     ref); the ref is still validated as before.
+#   It also moves io-mon 5693a90f -> b6b4b79f, which every monitored
+#   action the gate runs sees through the shim: the Linux shim no longer
+#   exports the Nim runtime (NimMain and two more), a monitored host
+#   takes the shim's terminating-signal handlers for the default, a host
+#   with no dependency set drops an inherited REPRO_MONITOR_DEP_SHM, and
+#   Windows enforces the capture budget. The lock-update, revision and
+#   clone attacks, a committed hooks-directory link, a managed body slot
+#   that is a link and the dispatcher re-entry loop are still refused or
+#   bounded by this build. narHash recomputed with `nix flake prefetch`;
+#   the module digest with `git show
+#   <rev>:libs/repro_cli_support/src/repro_cli_support.nim | sha256sum`.
 PINS_INPUT = 'metacraft-github-actions'
 REVIEWED = MappingProxyType({
     '37a109c4e1cf650e6eb79b11d9fadf6e49e64614': MappingProxyType({
@@ -254,6 +282,10 @@ REVIEWED = MappingProxyType({
     '2075be954a7872f4a9edea8f3e150e6837586170': MappingProxyType({
         'narHash': 'sha256-mkqW6IOS6ip1BJcP3z3n+yjnHyI7XLxQBY7ExTsFIZ0=',
         'source_sha': 'b86a769aef71d41fa22594cbbe2b6333ff7ffdc9019fe34e4212e5a65362fb9e',
+    }),
+    '7925def1228c7e617739424128fcfb6afc125a5f': MappingProxyType({
+        'narHash': 'sha256-uGsSOqw4iBTRsbn/tTquYm4kLOGY61LQGWZZ+gMpEAo=',
+        'source_sha': '5699c51cbd32f9ee2ed69ab60c5fb3ee5ef079914dffd7b45beb55fcc7dca6c6',
     }),
 })
 HOOKS = ('pre-commit', 'pre-push', 'post-commit', 'post-checkout', 'post-merge')
