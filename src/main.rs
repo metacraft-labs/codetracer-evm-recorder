@@ -485,9 +485,17 @@ fn render_recording(recording: &onchain::OnchainRecording) -> String {
 
     let _ = writeln!(
         out,
-        "source attribution: {} of {} address(es) mapped",
+        "source attribution: {} of {} address(es) mapped{}",
         recording.mapped_addresses,
         recording.source_lookups.len(),
+        if recording.unverified_kept_addresses > 0 {
+            format!(
+                "; {} more kept despite a bytecode mismatch (--allow-source-mismatch)",
+                recording.unverified_kept_addresses
+            )
+        } else {
+            String::new()
+        },
     );
     for lookup in &recording.source_lookups {
         let mut line = format!("  {} {}", lookup.address, describe_source(&lookup.outcome));
@@ -584,7 +592,11 @@ async fn trace_block(args: TraceBlockArgs) -> Result<()> {
                     "stepsOnListing": rec.steps_on_listing,
                     "succeeded": rec.succeeded, "gasUsed": rec.gas_used,
                     "logs": rec.log_count, "calls": rec.call_count,
+                    // Addresses whose recompile describes the deployed code, and only those.
                     "mappedAddresses": rec.mapped_addresses,
+                    // Addresses whose recompile does NOT describe the deployed code but was
+                    // kept under --allow-source-mismatch; never counted in mappedAddresses.
+                    "unverifiedKeptAddresses": rec.unverified_kept_addresses,
                     "lookedUpAddresses": rec.source_lookups.len(),
                     "report": report_path.file_name().map(|n| n.to_string_lossy().to_string()),
                 })
@@ -632,14 +644,20 @@ fn describe_source(outcome: &onchain::SourceOutcome) -> String {
         O::Mapped {
             contract_name,
             source_files,
+            full,
             prefix_match,
             deployed_len,
             ast,
             storage_layout,
         } => format!(
-            "mapped as {contract_name} ({source_files} source file(s)); \
+            "mapped as {contract_name} ({source_files} source file(s)); {}: \
              recompiled code matches the first {prefix_match} of {deployed_len} deployed bytes; \
              source map, {}, {}",
+            if *full {
+                "full match"
+            } else {
+                "partial match, the metadata section differs"
+            },
             if *ast { "AST" } else { "no AST" },
             if *storage_layout {
                 "storage layout"
@@ -652,13 +670,14 @@ fn describe_source(outcome: &onchain::SourceOutcome) -> String {
             "not looked up on Sourcify: {limit} address(es) already were (--max-source-lookups)"
         ),
         O::BytecodeMismatch {
+            reason,
             prefix_match,
             recompiled_len,
             deployed_len,
             kept,
         } => format!(
             "RECOMPILE DOES NOT DESCRIBE THE DEPLOYED CODE \
-             (common prefix {prefix_match} B; recompiled {recompiled_len} B, \
+             ({reason}; common prefix {prefix_match} B; recompiled {recompiled_len} B, \
              deployed {deployed_len} B) — {}",
             if *kept {
                 "kept anyway (--allow-source-mismatch): source lines may be wrong"

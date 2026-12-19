@@ -391,6 +391,127 @@ pub fn strip_cbor_metadata_len(code: &[u8]) -> usize {
     }
 }
 
+/// Whether `section` is exactly one metadata section as solc appends it: an optional INVALID
+/// (0xfe) separator, one CBOR map, and that map's length as two big-endian bytes, where the
+/// map fills the declared length exactly and is well-formed in the strict sense below. The
+/// layout is the one [`strip_cbor_metadata_len`] cuts off; see
+/// <https://docs.soliditylang.org/en/latest/metadata.html#encoding-of-the-metadata-hash-in-the-bytecode>.
+///
+/// The map is decoded here rather than with a CBOR library because solc emits a small, fixed
+/// subset of CBOR (RFC 8949, <https://www.rfc-editor.org/rfc/rfc8949.html#section-3>): one
+/// definite-length map whose keys are text strings (solc writes `ipfs`, `bzzr0`, `bzzr1`,
+/// `solc` and `experimental`; the names themselves are not checked) and whose values are
+/// byte strings, text strings or `true`/`false`. A
+/// general decoder accepts far more than that (tags, nested items, floats, indefinite
+/// lengths), and this package depends on no CBOR crate. Accepted here is only that subset,
+/// with every length in its shortest form, text in UTF-8, no key repeated and nothing after
+/// the map.
+pub fn is_strict_metadata_section(section: &[u8]) -> bool {
+    let Some((body, length)) = section.split_last_chunk::<2>() else {
+        return false;
+    };
+    let declared = u16::from_be_bytes(*length) as usize;
+    if declared == 0 {
+        return false;
+    }
+    let map = if body.len() == declared {
+        body
+    } else if body.len() == declared + 1 && body[0] == 0xfe {
+        &body[1..]
+    } else {
+        return false;
+    };
+    decode_metadata_map(map).is_some()
+}
+
+/// Decode `bytes` as exactly one metadata map (see [`is_strict_metadata_section`]), or `None`.
+fn decode_metadata_map(bytes: &[u8]) -> Option<()> {
+    let mut reader = CborReader { bytes, pos: 0 };
+    let (major, entries) = reader.head()?;
+    if major != 5 {
+        return None;
+    }
+    let mut keys: Vec<&[u8]> = Vec::new();
+    for _ in 0..entries {
+        // Every iteration consumes at least one byte or fails, so a huge declared count ends
+        // at the end of `bytes`.
+        let (major, len) = reader.head()?;
+        if major != 3 {
+            return None;
+        }
+        let key = reader.take(len)?;
+        std::str::from_utf8(key).ok()?;
+        if keys.contains(&key) {
+            return None;
+        }
+        keys.push(key);
+        match reader.peek()? {
+            // `false`, `true`.
+            0xf4 | 0xf5 => reader.pos += 1,
+            _ => {
+                // A byte string or a text string.
+                let (major, len) = reader.head()?;
+                if major != 2 && major != 3 {
+                    return None;
+                }
+                let value = reader.take(len)?;
+                if major == 3 {
+                    std::str::from_utf8(value).ok()?;
+                }
+            }
+        }
+    }
+    (reader.pos == bytes.len()).then_some(())
+}
+
+/// A cursor over CBOR bytes for [`decode_metadata_map`].
+struct CborReader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> CborReader<'a> {
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    /// The next `n` bytes, or `None` when fewer remain.
+    fn take(&mut self, n: u64) -> Option<&'a [u8]> {
+        let n = usize::try_from(n).ok()?;
+        let end = self.pos.checked_add(n)?;
+        let taken = self.bytes.get(self.pos..end)?;
+        self.pos = end;
+        Some(taken)
+    }
+
+    /// An item's head: its major type and argument (RFC 8949 §3). Refuses the reserved
+    /// additional-information values, indefinite lengths, and an argument not written in its
+    /// shortest form.
+    fn head(&mut self) -> Option<(u8, u64)> {
+        let initial = self.peek()?;
+        self.pos += 1;
+        let major = initial >> 5;
+        let argument = match initial & 0x1f {
+            info @ 0..=23 => u64::from(info),
+            24 => self.uint(1, 24)?,
+            25 => self.uint(2, 0x100)?,
+            26 => self.uint(4, 0x1_0000)?,
+            27 => self.uint(8, 0x1_0000_0000)?,
+            _ => return None,
+        };
+        Some((major, argument))
+    }
+
+    /// A `width`-byte big-endian argument, refused when below `min` (a shorter form exists).
+    fn uint(&mut self, width: u64, min: u64) -> Option<u64> {
+        let value = self
+            .take(width)?
+            .iter()
+            .fold(0u64, |acc, &b| (acc << 8) | u64::from(b));
+        (value >= min).then_some(value)
+    }
+}
+
 /// Strip the commit-hash suffix from a metadata `compiler.version` string.
 ///
 /// Solc renders its full version as `<semver>+commit.<hash>.<...>` (e.g.
@@ -526,9 +647,9 @@ async fn fetch_one(url: &str, v2: bool) -> eyre::Result<Option<SourcifyContract>
 ///
 /// Output selections solc does not know are not requested: `storageLayout` exists from 0.5.13
 /// and `evm.deployedBytecode.immutableReferences` from 0.6.5. The CBOR metadata solc appends is
-/// stripped from the runtime code, so a correct recompile is a PREFIX of the deployed code
-/// whatever the release, and the immutable references are returned so the caller can mask them
-/// in the deployed code before comparing.
+/// cut off the runtime code, so the artifacts describe the code alone; the section cut off and
+/// the immutable references are returned by [`compile_sourcify_bundle_with_immutables`], for
+/// the caller to compare the whole recompile with the deployed code.
 ///
 /// `preferred_contract_name` is used only when the metadata names no compilation target.
 pub fn compile_sourcify_bundle(
@@ -537,16 +658,32 @@ pub fn compile_sourcify_bundle(
     preferred_contract_name: Option<&str>,
 ) -> eyre::Result<ContractArtifacts> {
     compile_sourcify_bundle_with_immutables(bundle, solc_cmd, preferred_contract_name)
-        .map(|(artifacts, _)| artifacts)
+        .map(|recompile| recompile.artifacts)
 }
 
-/// [`compile_sourcify_bundle`], plus the byte ranges of the runtime code that hold immutable
-/// values: zero in the recompile, set at deployment in the deployed code.
+/// A recompile of a Sourcify bundle: the artifacts, and what comparing it with the deployed
+/// code needs besides them.
+#[derive(Clone)]
+pub struct SourcifyRecompile {
+    /// The artifacts. Their `runtime_bytecode` is solc's runtime code without
+    /// `metadata_section`.
+    pub artifacts: ContractArtifacts,
+    /// The byte ranges `(start, length)` of the runtime code that hold immutable values, as
+    /// solc reports them: zero in the recompile, set at deployment in the deployed code.
+    pub immutables: Vec<(usize, usize)>,
+    /// What [`strip_cbor_metadata_len`] cut off solc's runtime code: the INVALID separator
+    /// when there is one, the CBOR map and its two length bytes. Empty when solc appended no
+    /// metadata.
+    pub metadata_section: Vec<u8>,
+}
+
+/// [`compile_sourcify_bundle`], plus the immutable ranges and the metadata section of the
+/// runtime code (see [`SourcifyRecompile`]).
 pub fn compile_sourcify_bundle_with_immutables(
     bundle: &SourcifyContract,
     solc_cmd: &str,
     preferred_contract_name: Option<&str>,
-) -> eyre::Result<(ContractArtifacts, Vec<(usize, usize)>)> {
+) -> eyre::Result<SourcifyRecompile> {
     let metadata_json = bundle
         .metadata_json
         .as_deref()
@@ -747,7 +884,7 @@ pub fn compile_sourcify_bundle_with_immutables(
     let mut runtime_bytecode = alloy::hex::decode(code_hex).map_err(|e| {
         eyre::eyre!("deployed bytecode of `{file}:{name}` is not hex (an unlinked library?): {e}")
     })?;
-    runtime_bytecode.truncate(strip_cbor_metadata_len(&runtime_bytecode));
+    let metadata_section = runtime_bytecode.split_off(strip_cbor_metadata_len(&runtime_bytecode));
     if runtime_bytecode.is_empty() {
         return Err(eyre::eyre!(
             "`{file}:{name}` has empty runtime bytecode (an interface or abstract contract)"
@@ -825,8 +962,8 @@ pub fn compile_sourcify_bundle_with_immutables(
             .ok()
     };
 
-    Ok((
-        ContractArtifacts {
+    Ok(SourcifyRecompile {
+        artifacts: ContractArtifacts {
             name,
             source_map,
             runtime_bytecode,
@@ -837,7 +974,8 @@ pub fn compile_sourcify_bundle_with_immutables(
             solidity_ast,
         },
         immutables,
-    ))
+        metadata_section,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1225,6 +1363,102 @@ mod tests {
         let mut not_map = code.to_vec();
         not_map.extend_from_slice(&[0x60, 0x01, 0x00, 0x02]);
         assert_eq!(strip_cbor_metadata_len(&not_map), not_map.len());
+    }
+
+    /// `map`, then its length as two big-endian bytes.
+    fn with_length(map: &[u8]) -> Vec<u8> {
+        let mut section = map.to_vec();
+        section.extend_from_slice(&(map.len() as u16).to_be_bytes());
+        section
+    }
+
+    #[test]
+    fn metadata_sections_solc_emits_decode() {
+        // 0.8: {"ipfs": <34 bytes>, "solc": <3 bytes>}, with and without the separator.
+        let mut ipfs = vec![0xa2, 0x64, b'i', b'p', b'f', b's', 0x58, 0x22];
+        ipfs.extend_from_slice(&[0x12; 34]);
+        ipfs.extend_from_slice(&[0x64, b's', b'o', b'l', b'c', 0x43, 0x00, 0x08, 0x1c]);
+        assert!(is_strict_metadata_section(&with_length(&ipfs)));
+        let mut separated = vec![0xfe];
+        separated.extend_from_slice(&with_length(&ipfs));
+        assert!(is_strict_metadata_section(&separated));
+        // 0.5: {"bzzr0": <32 bytes>, "experimental": true}, and a prerelease's text "solc".
+        let mut bzzr = vec![0xa2, 0x65, b'b', b'z', b'z', b'r', b'0', 0x58, 0x20];
+        bzzr.extend_from_slice(&[0x11; 32]);
+        bzzr.extend_from_slice(&[0x6c]);
+        bzzr.extend_from_slice(b"experimental");
+        bzzr.push(0xf5);
+        assert!(is_strict_metadata_section(&with_length(&bzzr)));
+        let text = [
+            0xa1, 0x64, b's', b'o', b'l', b'c', 0x65, b'0', b'.', b'8', b'-', b'x',
+        ];
+        assert!(is_strict_metadata_section(&with_length(&text)));
+    }
+
+    #[test]
+    fn metadata_sections_outside_the_strict_subset_do_not_decode() {
+        let good = [0xa1, 0x64, b's', b'o', b'l', b'c', 0x43, 0x00, 0x08, 0x1c];
+        assert!(is_strict_metadata_section(&with_length(&good)));
+        let refused: Vec<(&str, Vec<u8>)> = vec![
+            (
+                "bytes after the map",
+                with_length(&[&good[..], &[0x00][..]].concat()),
+            ),
+            ("a declared length of 0", vec![0x00, 0x00]),
+            ("a length past the section", {
+                let mut s = with_length(&good);
+                s[good.len() + 1] += 1;
+                s
+            }),
+            ("two bytes before the map", {
+                let mut s = vec![0xfe, 0xfe];
+                s.extend_from_slice(&with_length(&good));
+                s
+            }),
+            ("a separator other than 0xfe", {
+                let mut s = vec![0x00];
+                s.extend_from_slice(&with_length(&good));
+                s
+            }),
+            (
+                "an array, not a map",
+                with_length(&[&[0x81][..], &good[1..6]].concat()),
+            ),
+            (
+                "an indefinite-length map",
+                with_length(&[&[0xbf][..], &good[1..], &[0xff][..]].concat()),
+            ),
+            ("a length not in its shortest form", {
+                with_length(&[
+                    0xa1, 0x78, 0x04, b's', b'o', b'l', b'c', 0x43, 0x00, 0x08, 0x1c,
+                ])
+            }),
+            (
+                "a key that is not text",
+                with_length(&[0xa1, 0x01, 0x43, 0x00, 0x08, 0x1c]),
+            ),
+            ("a key that is not UTF-8", {
+                with_length(&[0xa1, 0x62, 0xc3, 0x28, 0x43, 0x00, 0x08, 0x1c])
+            }),
+            ("a repeated key", {
+                with_length(&[0xa2, 0x61, b'a', 0x40, 0x61, b'a', 0x40])
+            }),
+            (
+                "a number as a value",
+                with_length(&[0xa1, 0x61, b'a', 0x01]),
+            ),
+            (
+                "a nested map as a value",
+                with_length(&[0xa1, 0x61, b'a', 0xa0]),
+            ),
+            ("a value cut short", with_length(&good[..good.len() - 1])),
+        ];
+        for (what, section) in refused {
+            assert!(
+                !is_strict_metadata_section(&section),
+                "{what} decoded: {section:02x?}"
+            );
+        }
     }
 
     #[test]
