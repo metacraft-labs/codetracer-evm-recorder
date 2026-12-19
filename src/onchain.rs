@@ -1114,19 +1114,12 @@ async fn resolve_source_for_address<P: Provider>(
         } => (*artifacts, immutables),
     };
 
-    // Immutable values are set at deployment and are zero in a recompile, so they are masked
-    // in the deployed code before the comparison, as Sourcify masks them.
-    let mut compared = deployed.to_vec();
-    for &(start, len) in &immutables {
-        let end = (start + len).min(compared.len());
-        if start < end {
-            compared[start..end].fill(0);
-        }
-    }
-    let prefix_match = common_prefix_len(&artifacts.runtime_bytecode, &compared);
-    let aligned = prefix_match == artifacts.runtime_bytecode.len().min(deployed.len());
+    let RecompileComparison {
+        prefix_match,
+        describes_deployed,
+    } = compare_recompile(&artifacts.runtime_bytecode, &deployed, &immutables);
 
-    if aligned {
+    if describes_deployed {
         let outcome = SourceOutcome::Mapped {
             contract_name: artifacts.name.clone(),
             source_files: artifacts.source_paths.len(),
@@ -1155,6 +1148,50 @@ async fn resolve_source_for_address<P: Provider>(
         },
         instructions,
     )
+}
+
+/// How a recompile compares with the code deployed at the address it was
+/// compiled for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RecompileComparison {
+    /// Bytes of common prefix between the recompile and the deployed code,
+    /// with the deployed code's immutable values masked.
+    prefix_match: usize,
+    /// Whether the recompile's artifacts (source map, AST, storage layout)
+    /// describe the deployed code, so the address may be mapped with them.
+    describes_deployed: bool,
+}
+
+/// The deployed code with the bytes of every immutable range set to zero.
+///
+/// Immutable values are set at deployment and are zero in a recompile, so
+/// they are masked in the deployed code before the comparison, as Sourcify
+/// masks them. A range that runs past the end of the code is cut at the end.
+fn mask_immutables(deployed: &[u8], immutables: &[(usize, usize)]) -> Vec<u8> {
+    let mut masked = deployed.to_vec();
+    for &(start, len) in immutables {
+        let end = start.saturating_add(len).min(masked.len());
+        if start < end {
+            masked[start..end].fill(0);
+        }
+    }
+    masked
+}
+
+/// Compare a recompile's runtime bytecode with the code deployed at its
+/// address, after masking `immutables` (byte ranges as `(start, length)`)
+/// in the deployed code.
+fn compare_recompile(
+    recompiled: &[u8],
+    deployed: &[u8],
+    immutables: &[(usize, usize)],
+) -> RecompileComparison {
+    let compared = mask_immutables(deployed, immutables);
+    let prefix_match = common_prefix_len(recompiled, &compared);
+    RecompileComparison {
+        prefix_match,
+        describes_deployed: prefix_match == recompiled.len().min(deployed.len()),
+    }
 }
 
 /// Length of the common prefix of two byte strings.
@@ -1616,6 +1653,384 @@ mod tests {
         match previous {
             Some(value) => unsafe { std::env::set_var("SOLC_PATH", value) },
             None => unsafe { std::env::remove_var("SOLC_PATH") },
+        }
+    }
+
+    /// Which recompiles are taken as describing the deployed code.
+    ///
+    /// A recompile is accepted only when it equals the deployed code apart
+    /// from the metadata section the code declares (and the immutable values
+    /// set at deployment). The fixtures below spell out the deployed code
+    /// byte by byte, so each test states exactly where the recompile ends
+    /// relative to that section.
+    ///
+    /// The two `resolve_source_for_address` tests run the real resolution
+    /// path against a real anvil node over real HTTP. The one thing they
+    /// supply is the recompile itself, placed in the per-process compile
+    /// cache that the path consults first: producing it for real needs a
+    /// Sourcify lookup over the network and a matching solc binary, and the
+    /// behaviour under test begins only after the recompile exists.
+    mod recompile_match {
+        use super::*;
+        use alloy::providers::ext::AnvilApi;
+
+        /// Runtime code of a small contract, ending in a STOP.
+        const CODE: [u8; 12] = [
+            0x60, 0x80, 0x60, 0x40, 0x52, 0x34, 0x80, 0x15, 0x60, 0x0f, 0x57, 0x00,
+        ];
+
+        /// A metadata section as solc 0.8 appends it: a CBOR map
+        /// `{"ipfs": <34 bytes>, "solc": <3 bytes>}`, then the map's length as
+        /// two big-endian bytes. See
+        /// https://docs.soliditylang.org/en/latest/metadata.html#encoding-of-the-metadata-hash-in-the-bytecode
+        fn metadata_section() -> Vec<u8> {
+            let mut section = vec![0xa2, 0x64, b'i', b'p', b'f', b's', 0x58, 0x22];
+            section.extend_from_slice(&[0x12; 34]);
+            section.extend_from_slice(&[0x64, b's', b'o', b'l', b'c', 0x43, 0x00, 0x08, 0x1c]);
+            let map_len = section.len() as u16;
+            section.extend_from_slice(&map_len.to_be_bytes());
+            section
+        }
+
+        /// `code`, then the INVALID byte solc 0.8 puts before the metadata,
+        /// then the metadata section: the layout of deployed code.
+        fn with_metadata(code: &[u8]) -> Vec<u8> {
+            let mut deployed = code.to_vec();
+            deployed.push(0xfe);
+            deployed.extend_from_slice(&metadata_section());
+            deployed
+        }
+
+        /// The length of the trailing metadata section `code` declares (the
+        /// CBOR map plus its two length bytes), computed here independently
+        /// of the code under test: the last two bytes give the map's length,
+        /// the map must fit, and it must start with a CBOR map header.
+        fn declared_section_len(code: &[u8]) -> Option<usize> {
+            let [.., hi, lo] = code else {
+                return None;
+            };
+            let map_len = u16::from_be_bytes([*hi, *lo]) as usize;
+            let total = map_len + 2;
+            (map_len > 0
+                && total <= code.len()
+                && (0xa0..=0xbf).contains(&code[code.len() - total]))
+            .then_some(total)
+        }
+
+        #[test]
+        fn a_recompile_that_stops_short_of_the_metadata_section_is_not_accepted() {
+            let deployed = with_metadata(&CODE);
+            let section = declared_section_len(&deployed).expect("the fixture declares a section");
+            assert_eq!(section, metadata_section().len());
+            // Where the contract's code ends: before the INVALID byte and the section.
+            let code_end = deployed.len() - section - 1;
+            assert_eq!(code_end, CODE.len());
+            // Three bytes short (the last opcodes dropped), one byte short, and
+            // one byte into the metadata section.
+            for cut in [code_end - 3, code_end - 1, code_end + 2] {
+                let recompiled = &deployed[..cut];
+                // Each recompile agrees with every deployed byte it has, so only
+                // where it ends can tell it apart from a correct one.
+                assert!(!recompiled.is_empty());
+                assert!(deployed.starts_with(recompiled));
+                let rest = deployed.len() - cut;
+                assert!(
+                    rest != section && rest != section + 1,
+                    "cut {cut} leaves exactly the metadata section"
+                );
+                let comparison = compare_recompile(recompiled, &deployed, &[]);
+                assert_eq!(comparison.prefix_match, cut);
+                assert!(
+                    !comparison.describes_deployed,
+                    "a recompile of {cut} of {} deployed bytes was accepted",
+                    deployed.len()
+                );
+            }
+        }
+
+        #[test]
+        fn a_strict_prefix_of_code_without_a_metadata_section_is_not_accepted() {
+            let deployed = CODE.to_vec();
+            // The last two bytes (0x5700) declare more than the code holds.
+            assert_eq!(declared_section_len(&deployed), None);
+            for cut in [1, 8, CODE.len() - 1] {
+                let recompiled = &deployed[..cut];
+                assert!(deployed.starts_with(recompiled));
+                assert!(recompiled.len() < deployed.len());
+                let comparison = compare_recompile(recompiled, &deployed, &[]);
+                assert_eq!(comparison.prefix_match, cut);
+                assert!(
+                    !comparison.describes_deployed,
+                    "the first {cut} of {} bytes were accepted",
+                    deployed.len()
+                );
+            }
+        }
+
+        #[test]
+        fn an_empty_recompile_is_not_accepted() {
+            // With a metadata section, without one, and code that is nothing
+            // BUT a metadata section, where an empty recompile is exactly what
+            // remains once the section is set aside.
+            let only_section = metadata_section();
+            assert_eq!(
+                declared_section_len(&only_section),
+                Some(only_section.len())
+            );
+            for deployed in [with_metadata(&CODE), CODE.to_vec(), only_section] {
+                assert!(!deployed.is_empty());
+                let comparison = compare_recompile(&[], &deployed, &[]);
+                assert_eq!(comparison.prefix_match, 0);
+                assert!(
+                    !comparison.describes_deployed,
+                    "an empty recompile was accepted for {} deployed bytes",
+                    deployed.len()
+                );
+            }
+        }
+
+        #[test]
+        fn a_recompile_longer_than_the_deployed_code_is_not_accepted() {
+            for deployed in [CODE.to_vec(), with_metadata(&CODE)] {
+                let mut recompiled = deployed.clone();
+                recompiled.push(0x5b);
+                // The deployed code is a prefix of the recompile, so only the
+                // recompile's extra byte tells them apart.
+                assert!(recompiled.starts_with(&deployed));
+                assert_eq!(recompiled.len(), deployed.len() + 1);
+                let comparison = compare_recompile(&recompiled, &deployed, &[]);
+                assert_eq!(comparison.prefix_match, deployed.len());
+                assert!(
+                    !comparison.describes_deployed,
+                    "a {}-byte recompile was accepted for {} deployed bytes",
+                    recompiled.len(),
+                    deployed.len()
+                );
+            }
+        }
+
+        #[test]
+        fn a_recompile_ending_where_the_declared_metadata_section_starts_is_accepted() {
+            // solc 0.8: the INVALID byte, then the section.
+            let deployed = with_metadata(&CODE);
+            let section = declared_section_len(&deployed).expect("the fixture declares a section");
+            assert_eq!(deployed.len(), CODE.len() + 1 + section);
+            assert_eq!(deployed[CODE.len()], 0xfe);
+            let comparison = compare_recompile(&CODE, &deployed, &[]);
+            assert_eq!(comparison.prefix_match, CODE.len());
+            assert!(comparison.describes_deployed);
+
+            // Older releases: the section directly after the code.
+            let mut older = CODE.to_vec();
+            older.extend_from_slice(&metadata_section());
+            assert_eq!(declared_section_len(&older), Some(older.len() - CODE.len()));
+            let comparison = compare_recompile(&CODE, &older, &[]);
+            assert_eq!(comparison.prefix_match, CODE.len());
+            assert!(comparison.describes_deployed);
+        }
+
+        #[test]
+        fn an_identical_recompile_is_accepted() {
+            for deployed in [CODE.to_vec(), with_metadata(&CODE)] {
+                let comparison = compare_recompile(&deployed, &deployed, &[]);
+                assert_eq!(comparison.prefix_match, deployed.len());
+                assert!(comparison.describes_deployed);
+            }
+        }
+
+        #[test]
+        fn immutable_values_are_masked_before_the_comparison() {
+            // PUSH32 <immutable> PUSH1 0 MSTORE STOP: zero in the recompile,
+            // set at deployment.
+            let mut recompiled = vec![0x7f];
+            recompiled.extend_from_slice(&[0u8; 32]);
+            recompiled.extend_from_slice(&[0x60, 0x00, 0x52, 0x00]);
+            let mut deployed_code = recompiled.clone();
+            deployed_code[1..33].fill(0xab);
+            let deployed = with_metadata(&deployed_code);
+            let immutables = [(1usize, 32usize)];
+
+            let masked = compare_recompile(&recompiled, &deployed, &immutables);
+            assert_eq!(masked.prefix_match, recompiled.len());
+            assert!(masked.describes_deployed);
+
+            // Without the mask the same recompile differs at the first
+            // immutable byte, so the acceptance above is the mask's doing.
+            let unmasked = compare_recompile(&recompiled, &deployed, &[]);
+            assert_eq!(unmasked.prefix_match, 1);
+            assert!(!unmasked.describes_deployed);
+        }
+
+        /// Place `runtime_bytecode` in the compile cache as the recompile of
+        /// `address` on `chain_id`, where `resolve_source_for_address` finds it
+        /// before it would ask Sourcify.
+        fn seed_recompile(chain_id: u64, address: Address, runtime_bytecode: Vec<u8>) {
+            let artifacts = ContractArtifacts {
+                name: "Recompiled".to_string(),
+                source_map: SourceMap::parse(""),
+                pc_to_idx: build_pc_to_instruction_index(&runtime_bytecode),
+                runtime_bytecode,
+                source_paths: vec![PathBuf::from("Recompiled.sol")],
+                source_contents: vec![String::new()],
+                storage_layout: None,
+                solidity_ast: None,
+            };
+            COMPILED
+                .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+                .lock()
+                .expect("the compile cache lock is not poisoned")
+                .insert(
+                    (chain_id, address),
+                    Compiled::Ok {
+                        artifacts: Box::new(artifacts),
+                        immutables: Vec::new(),
+                    },
+                );
+        }
+
+        /// A fresh anvil node with `code` at `address` in a mined block.
+        /// Returns the node (which stops when dropped) and the block whose
+        /// state holds the code.
+        async fn chain_with_code(
+            address: Address,
+            code: &[u8],
+        ) -> (alloy::node_bindings::AnvilInstance, u64) {
+            let anvil_on_path = std::process::Command::new("anvil")
+                .arg("--version")
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            assert!(
+                anvil_on_path,
+                "anvil is not on PATH: this test resolves against a real chain and \
+                 must not be silently skipped; run it inside `nix develop`"
+            );
+            let anvil = crate::anvil_node::spawn(alloy::node_bindings::Anvil::new())
+                .expect("anvil should start");
+            let provider = build_provider(&anvil.endpoint()).expect("provider for anvil");
+            provider
+                .anvil_set_code(address, alloy::primitives::Bytes::copy_from_slice(code))
+                .await
+                .expect("anvil_setCode");
+            provider
+                .anvil_mine(Some(1), None)
+                .await
+                .expect("anvil_mine");
+            let block = provider.get_block_number().await.expect("block number");
+            let served = provider
+                .get_code_at(address)
+                .block_id(block.into())
+                .await
+                .expect("eth_getCode");
+            assert_eq!(
+                served.to_vec(),
+                code.to_vec(),
+                "the chain serves the code it was given"
+            );
+            (anvil, block)
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_short_recompile_is_neither_mapped_nor_registered() {
+            let address = Address::from([0x5au8; 20]);
+            let deployed = with_metadata(&CODE);
+            let (anvil, block) = chain_with_code(address, &deployed).await;
+            let provider = build_provider(&anvil.endpoint()).expect("provider for anvil");
+            let short = CODE[..CODE.len() - 3].to_vec();
+            assert!(deployed.starts_with(&short));
+            seed_recompile(anvil.chain_id(), address, short.clone());
+
+            let mut options = OnchainOptions::new(anvil.endpoint(), TxHash::ZERO, PathBuf::new());
+            options.disassembly_fallback = false;
+            let mut registry = ContractRegistry::new();
+            let (outcome, listing) = resolve_source_for_address(
+                &provider,
+                address,
+                anvil.chain_id(),
+                block,
+                &options,
+                true,
+                &mut registry,
+            )
+            .await;
+            assert!(
+                matches!(
+                    outcome,
+                    SourceOutcome::BytecodeMismatch {
+                        kept: false,
+                        recompiled_len,
+                        deployed_len,
+                        ..
+                    } if recompiled_len == short.len() && deployed_len == deployed.len()
+                ),
+                "unexpected outcome: {outcome:?}"
+            );
+            assert!(listing.is_none());
+            assert!(registry.get(&address).is_none());
+
+            // Kept on request, and still reported as a mismatch, not as mapped.
+            options.allow_source_mismatch = true;
+            let mut kept_registry = ContractRegistry::new();
+            let (outcome, _) = resolve_source_for_address(
+                &provider,
+                address,
+                anvil.chain_id(),
+                block,
+                &options,
+                true,
+                &mut kept_registry,
+            )
+            .await;
+            assert!(
+                matches!(outcome, SourceOutcome::BytecodeMismatch { kept: true, .. }),
+                "unexpected outcome: {outcome:?}"
+            );
+            assert_eq!(
+                kept_registry
+                    .get(&address)
+                    .map(|a| a.runtime_bytecode.as_slice()),
+                Some(short.as_slice())
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_recompile_matching_up_to_the_metadata_section_is_mapped_and_registered() {
+            let address = Address::from([0x5bu8; 20]);
+            let deployed = with_metadata(&CODE);
+            let (anvil, block) = chain_with_code(address, &deployed).await;
+            let provider = build_provider(&anvil.endpoint()).expect("provider for anvil");
+            seed_recompile(anvil.chain_id(), address, CODE.to_vec());
+
+            let options = OnchainOptions::new(anvil.endpoint(), TxHash::ZERO, PathBuf::new());
+            let mut registry = ContractRegistry::new();
+            let (outcome, listing) = resolve_source_for_address(
+                &provider,
+                address,
+                anvil.chain_id(),
+                block,
+                &options,
+                true,
+                &mut registry,
+            )
+            .await;
+            assert!(
+                matches!(
+                    outcome,
+                    SourceOutcome::Mapped {
+                        prefix_match,
+                        deployed_len,
+                        ..
+                    } if prefix_match == CODE.len() && deployed_len == deployed.len()
+                ),
+                "unexpected outcome: {outcome:?}"
+            );
+            assert!(listing.is_none());
+            assert_eq!(
+                registry
+                    .get(&address)
+                    .map(|a| a.runtime_bytecode.as_slice()),
+                Some(CODE.as_slice())
+            );
         }
     }
 }
