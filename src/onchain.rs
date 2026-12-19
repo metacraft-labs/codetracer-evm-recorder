@@ -1181,6 +1181,27 @@ fn mask_immutables(deployed: &[u8], immutables: &[(usize, usize)]) -> Vec<u8> {
 /// Compare a recompile's runtime bytecode with the code deployed at its
 /// address, after masking `immutables` (byte ranges as `(start, length)`)
 /// in the deployed code.
+///
+/// The recompile describes the deployed code in exactly two cases:
+///
+/// 1. it equals the masked deployed code; or
+/// 2. it equals the masked deployed code up to the metadata section the
+///    deployed code declares, and nothing is left over. The recompile has
+///    its own metadata cut off by
+///    [`source_fetcher::strip_cbor_metadata_len`], so the deployed code is
+///    cut at the point the same function finds in it: the start of the CBOR
+///    map whose length the last two bytes give (big-endian, not counting the
+///    two length bytes), together with the one INVALID byte newer releases
+///    put before it. See
+///    <https://docs.soliditylang.org/en/latest/metadata.html#encoding-of-the-metadata-hash-in-the-bytecode>.
+///    Where the deployed code declares no such section, only case 1 applies.
+///
+/// Anything else is not accepted. In particular, a recompile is not
+/// accepted merely because it is a prefix of the deployed code: a recompile
+/// that ends early, before the declared section starts, would attribute its
+/// source map, AST and storage layout to code it does not contain. An empty
+/// recompile is never accepted, and neither is one longer than the deployed
+/// code.
 fn compare_recompile(
     recompiled: &[u8],
     deployed: &[u8],
@@ -1188,18 +1209,22 @@ fn compare_recompile(
 ) -> RecompileComparison {
     let compared = mask_immutables(deployed, immutables);
     let prefix_match = common_prefix_len(recompiled, &compared);
+    // The deployed code without its declared metadata section, or all of it
+    // when it declares none. Read from the code as deployed: the length
+    // bytes are not an immutable, and masking must not move the cut.
+    let code_len = source_fetcher::strip_cbor_metadata_len(deployed);
+    let covers_every_byte = prefix_match == recompiled.len();
+    let ends_where_deployed_code_ends = recompiled.len() == deployed.len()
+        || (code_len < deployed.len() && recompiled.len() == code_len);
     RecompileComparison {
         prefix_match,
-        describes_deployed: prefix_match == recompiled.len().min(deployed.len()),
+        describes_deployed: !recompiled.is_empty()
+            && covers_every_byte
+            && ends_where_deployed_code_ends,
     }
 }
 
 /// Length of the common prefix of two byte strings.
-///
-/// Used rather than equality because solc is invoked with
-/// `--no-cbor-metadata`, so a correct recompile is a PREFIX of the deployed
-/// code (which carries the metadata hash solc appends) rather than equal to
-/// it.
 fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
     a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
 }
