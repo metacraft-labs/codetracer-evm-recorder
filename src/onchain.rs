@@ -1328,15 +1328,18 @@ fn check_immutable_ranges(
 ///      own; and
 ///    - both decode strictly as solc's CBOR map
 ///      ([`source_fetcher::is_strict_metadata_section`]): one map, nothing
-///      after it, filling the declared length exactly.
+///      after it, filling the declared length exactly; and
+///    - both maps have the same shape
+///      ([`source_fetcher::metadata_section_shape`]): the same keys, in the
+///      same order, with values of the same types and the same lengths.
 ///
 ///    Metadata hashes the source files and compiler settings, so two
-///    builds of the same code can differ there, but its length is fixed by
-///    the same settings. Without the length and decoding rules, the bytes a
-///    partial match leaves uncompared could be anything a two-byte length
-///    can declare. With them, the only bytes left uncompared are those of
-///    the deployed map; its keys and string values are not compared with
-///    the recompile's.
+///    builds of the same code can differ there, but its length and the
+///    entries solc writes are fixed by the same settings. Without the
+///    length, decoding and shape rules, the bytes a partial match leaves
+///    uncompared could be anything a two-byte length can declare. With
+///    them, the only bytes left uncompared are the contents of the deployed
+///    map's values, such as the metadata hash and the compiler version.
 ///
 /// Anything else is not accepted: an empty recompile, one that is merely a
 /// prefix of the deployed code or longer than it, a `recompiled_metadata`
@@ -1385,7 +1388,7 @@ fn match_recompile(
     compared: &[u8],
     prefix_match: usize,
 ) -> Result<bool, String> {
-    use crate::source_fetcher::{is_strict_metadata_section, strip_cbor_metadata_len};
+    use crate::source_fetcher::{metadata_section_shape, strip_cbor_metadata_len};
 
     if recompiled.is_empty() {
         return Err("the recompile has no runtime code".to_string());
@@ -1441,15 +1444,40 @@ fn match_recompile(
             recompiled_metadata.len()
         ));
     }
-    if !is_strict_metadata_section(deployed_metadata) {
+    let Some(deployed_shape) = metadata_section_shape(deployed_metadata) else {
         return Err("the deployed metadata section does not decode as solc's CBOR map".to_string());
-    }
-    if !is_strict_metadata_section(recompiled_metadata) {
+    };
+    let Some(recompiled_shape) = metadata_section_shape(recompiled_metadata) else {
         return Err(
             "the recompile's metadata section does not decode as solc's CBOR map".to_string(),
         );
+    };
+    if deployed_shape != recompiled_shape {
+        return Err(format!(
+            "the deployed metadata map's entries differ from the recompile's in their keys, \
+             order, value types or value lengths: {{{}}} against {{{}}}",
+            describe_metadata_shape(&deployed_shape),
+            describe_metadata_shape(&recompiled_shape)
+        ));
     }
     Ok(false)
+}
+
+/// A metadata map's shape for a mismatch reason, such as
+/// `"ipfs": bytes(34), "solc": bytes(3)`. Keys are quoted and escaped as
+/// Rust debug strings, since they come from the deployed code.
+fn describe_metadata_shape(shape: &[source_fetcher::MetadataEntryShape<'_>]) -> String {
+    use crate::source_fetcher::MetadataValueType;
+
+    shape
+        .iter()
+        .map(|entry| match entry.value_type {
+            MetadataValueType::Bytes => format!("{:?}: bytes({})", entry.key, entry.value_len),
+            MetadataValueType::Text => format!("{:?}: text({})", entry.key, entry.value_len),
+            MetadataValueType::Bool => format!("{:?}: bool", entry.key),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Length of the common prefix of two byte strings.
@@ -2331,6 +2359,128 @@ mod tests {
             assert!(
                 !comparison.full,
                 "a recompile with other metadata was taken as a full match"
+            );
+            assert_eq!(comparison.mismatch, None);
+        }
+
+        /// Deployed code that is [`CODE`], the INVALID byte, and a section
+        /// holding `deployed_map`, with the recompile's own metadata (the
+        /// INVALID byte and [`metadata_section`]): `(deployed, own_tail)`.
+        ///
+        /// The guards establish that the deployed section passes every
+        /// partial-match rule but the comparison of the two maps' shapes: it
+        /// is not the recompile's own, it has the same length and declares
+        /// the same map length, and both sections decode strictly. Under
+        /// those rules alone such a recompile is a partial match.
+        fn deployed_with_map(deployed_map: &[u8], what: &str) -> (Vec<u8>, Vec<u8>) {
+            let own_tail = separated(&metadata_section());
+            let deployed_tail = separated(&section_of(deployed_map));
+            assert_eq!(
+                deployed_map.len(),
+                solc_map(0x12, 34).len(),
+                "{what}: the fixture's map is not as long as the recompile's"
+            );
+            assert_eq!(deployed_tail.len(), own_tail.len());
+            assert_eq!(
+                deployed_tail[deployed_tail.len() - 2..],
+                own_tail[own_tail.len() - 2..]
+            );
+            assert_ne!(deployed_tail, own_tail);
+            assert!(
+                crate::source_fetcher::is_strict_metadata_section(&deployed_tail),
+                "{what}: the fixture's section does not decode strictly"
+            );
+            assert!(crate::source_fetcher::is_strict_metadata_section(&own_tail));
+            let deployed = followed_by(&CODE, &deployed_tail);
+            assert_eq!(metadata_tail(&deployed), deployed_tail.as_slice());
+            (deployed, own_tail)
+        }
+
+        /// Asserts that a recompile is refused against [`deployed_with_map`]
+        /// of `deployed_map`, and refused for the shape of the deployed map.
+        fn assert_shape_refused(deployed_map: &[u8], what: &str) {
+            let (deployed, own_tail) = deployed_with_map(deployed_map, what);
+            let comparison = compare_recompile(&CODE, &own_tail, &deployed, &[]);
+            assert_eq!(comparison.prefix_match, CODE.len());
+            assert!(
+                !comparison.describes_deployed,
+                "{what}: a deployed metadata map of another shape was accepted as a partial match"
+            );
+            assert!(
+                comparison
+                    .mismatch
+                    .as_deref()
+                    .is_some_and(|reason| reason.contains("metadata map's entries differ")),
+                "{what}: refused for another reason: {:?}",
+                comparison.mismatch
+            );
+        }
+
+        #[test]
+        fn a_metadata_map_with_a_renamed_key_is_not_accepted() {
+            // {"ipfx": <34 bytes>, "solc": <3 bytes>}: one key byte differs.
+            let mut map = solc_map(0x12, 34);
+            assert_eq!(&map[1..6], &[0x64, b'i', b'p', b'f', b's']);
+            map[5] = b'x';
+            assert_shape_refused(&map, "a renamed key");
+        }
+
+        #[test]
+        fn a_metadata_map_with_a_value_of_another_type_is_not_accepted() {
+            // {"ipfs": <34 bytes>, "solc": <3-byte text>}: the head of the
+            // `solc` value says text (major type 3) instead of bytes (major
+            // type 2), over the same three bytes, which are valid UTF-8.
+            let mut map = solc_map(0x12, 34);
+            let head = map.len() - 4;
+            assert_eq!(&map[head..], &[0x43, 0x00, 0x08, 0x1c]);
+            map[head] = 0x63;
+            assert_shape_refused(&map, "a value of another type");
+        }
+
+        #[test]
+        fn a_metadata_map_with_its_keys_swapped_is_not_accepted() {
+            // {"solc": <3 bytes>, "ipfs": <34 bytes>}: the same two entries,
+            // in the other order.
+            let own = solc_map(0x12, 34);
+            // The map header, the `ipfs` entry (5 + 2 + 34 bytes) and the
+            // `solc` entry (5 + 4 bytes).
+            let (ipfs, solc) = own[1..].split_at(41);
+            assert_eq!(&ipfs[..5], &[0x64, b'i', b'p', b'f', b's']);
+            assert_eq!(&solc[..5], &[0x64, b's', b'o', b'l', b'c']);
+            assert_eq!(solc.len(), 9);
+            let swapped = [&own[..1], solc, ipfs].concat();
+            assert_shape_refused(&swapped, "swapped keys");
+        }
+
+        #[test]
+        fn a_metadata_map_with_values_of_other_lengths_is_not_accepted() {
+            // {"ipfs": <33 bytes>, "solc": <4 bytes>}: one byte moved from
+            // the first value to the second, so the map's length is kept.
+            let mut map = vec![0xa2, 0x64, b'i', b'p', b'f', b's', 0x58, 0x21];
+            map.extend_from_slice(&[0x12; 33]);
+            map.extend_from_slice(&[0x64, b's', b'o', b'l', b'c', 0x44, 0x00, 0x08, 0x1c, 0x00]);
+            assert_shape_refused(&map, "values of other lengths");
+        }
+
+        #[test]
+        fn a_metadata_map_of_the_same_shape_with_other_values_is_a_partial_match() {
+            // {"ipfs": <34 other bytes>, "solc": <3 other bytes>}: another
+            // hash and another compiler version, in the recompile's shape.
+            let mut map = solc_map(0x56, 34);
+            let version = map.len() - 3;
+            assert_eq!(map[version - 1], 0x43);
+            map[version..].copy_from_slice(&[0x00, 0x08, 0x1e]);
+            let (deployed, own_tail) = deployed_with_map(&map, "other values");
+            let comparison = compare_recompile(&CODE, &own_tail, &deployed, &[]);
+            assert_eq!(comparison.prefix_match, CODE.len());
+            assert!(
+                comparison.describes_deployed,
+                "a deployed metadata map of the recompile's shape was refused: {:?}",
+                comparison.mismatch
+            );
+            assert!(
+                !comparison.full,
+                "a recompile with other metadata values was taken as a full match"
             );
             assert_eq!(comparison.mismatch, None);
         }

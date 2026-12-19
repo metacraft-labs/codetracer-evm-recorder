@@ -405,33 +405,66 @@ pub fn strip_cbor_metadata_len(code: &[u8]) -> usize {
 /// general decoder accepts far more than that (tags, nested items, floats, indefinite
 /// lengths), and this package depends on no CBOR crate. Accepted here is only that subset,
 /// with every length in its shortest form, text in UTF-8, no key repeated and nothing after
-/// the map.
+/// the map. [`metadata_section_shape`] decodes the same sections and also returns the map's
+/// shape.
 pub fn is_strict_metadata_section(section: &[u8]) -> bool {
-    let Some((body, length)) = section.split_last_chunk::<2>() else {
-        return false;
-    };
+    metadata_section_shape(section).is_some()
+}
+
+/// The type of one value in a metadata map: the three kinds of value
+/// [`is_strict_metadata_section`] accepts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetadataValueType {
+    /// A byte string (CBOR major type 2), such as the `ipfs` hash or the `solc` version.
+    Bytes,
+    /// A text string (CBOR major type 3), such as a prerelease's `solc` version.
+    Text,
+    /// `true` or `false` (CBOR simple values 21 and 20), such as `experimental`.
+    Bool,
+}
+
+/// One entry of a metadata map as [`metadata_section_shape`] describes it: everything about
+/// the entry except its value's bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MetadataEntryShape<'a> {
+    /// The key, as written in the map.
+    pub key: &'a str,
+    /// The type of the value.
+    pub value_type: MetadataValueType,
+    /// The length of the value's content in bytes: a string's length, and 0 for a boolean,
+    /// whose value is its head byte.
+    pub value_len: usize,
+}
+
+/// The shape of the map in `section`, or `None` when `section` is not a metadata section that
+/// [`is_strict_metadata_section`] accepts: the map's entries in the order they are written,
+/// each with its key, the type of its value and the length of its value. Two maps with the
+/// same shape differ at most in the bytes of their values.
+pub fn metadata_section_shape(section: &[u8]) -> Option<Vec<MetadataEntryShape<'_>>> {
+    let (body, length) = section.split_last_chunk::<2>()?;
     let declared = u16::from_be_bytes(*length) as usize;
     if declared == 0 {
-        return false;
+        return None;
     }
     let map = if body.len() == declared {
         body
     } else if body.len() == declared + 1 && body[0] == 0xfe {
         &body[1..]
     } else {
-        return false;
+        return None;
     };
-    decode_metadata_map(map).is_some()
+    decode_metadata_map(map)
 }
 
-/// Decode `bytes` as exactly one metadata map (see [`is_strict_metadata_section`]), or `None`.
-fn decode_metadata_map(bytes: &[u8]) -> Option<()> {
+/// Decode `bytes` as exactly one metadata map (see [`is_strict_metadata_section`]), and
+/// return its entries' shapes in the order they are written, or `None`.
+fn decode_metadata_map(bytes: &[u8]) -> Option<Vec<MetadataEntryShape<'_>>> {
     let mut reader = CborReader { bytes, pos: 0 };
     let (major, entries) = reader.head()?;
     if major != 5 {
         return None;
     }
-    let mut keys: Vec<&[u8]> = Vec::new();
+    let mut shape: Vec<MetadataEntryShape<'_>> = Vec::new();
     for _ in 0..entries {
         // Every iteration consumes at least one byte or fails, so a huge declared count ends
         // at the end of `bytes`.
@@ -439,29 +472,38 @@ fn decode_metadata_map(bytes: &[u8]) -> Option<()> {
         if major != 3 {
             return None;
         }
-        let key = reader.take(len)?;
-        std::str::from_utf8(key).ok()?;
-        if keys.contains(&key) {
+        let key = std::str::from_utf8(reader.take(len)?).ok()?;
+        if shape.iter().any(|entry| entry.key == key) {
             return None;
         }
-        keys.push(key);
-        match reader.peek()? {
+        let (value_type, value_len) = match reader.peek()? {
             // `false`, `true`.
-            0xf4 | 0xf5 => reader.pos += 1,
+            0xf4 | 0xf5 => {
+                reader.pos += 1;
+                (MetadataValueType::Bool, 0)
+            }
             _ => {
                 // A byte string or a text string.
                 let (major, len) = reader.head()?;
-                if major != 2 && major != 3 {
-                    return None;
-                }
+                let value_type = match major {
+                    2 => MetadataValueType::Bytes,
+                    3 => MetadataValueType::Text,
+                    _ => return None,
+                };
                 let value = reader.take(len)?;
-                if major == 3 {
+                if value_type == MetadataValueType::Text {
                     std::str::from_utf8(value).ok()?;
                 }
+                (value_type, value.len())
             }
-        }
+        };
+        shape.push(MetadataEntryShape {
+            key,
+            value_type,
+            value_len,
+        });
     }
-    (reader.pos == bytes.len()).then_some(())
+    (reader.pos == bytes.len()).then_some(shape)
 }
 
 /// A cursor over CBOR bytes for [`decode_metadata_map`].
@@ -1459,6 +1501,68 @@ mod tests {
                 "{what} decoded: {section:02x?}"
             );
         }
+    }
+
+    #[test]
+    fn metadata_section_shapes_list_the_entries_in_order() {
+        fn entry(
+            key: &str,
+            value_type: MetadataValueType,
+            value_len: usize,
+        ) -> MetadataEntryShape<'_> {
+            MetadataEntryShape {
+                key,
+                value_type,
+                value_len,
+            }
+        }
+        // 0.8: {"ipfs": <34 bytes>, "solc": <3 bytes>}, with and without the separator.
+        let mut ipfs_entry = vec![0x64, b'i', b'p', b'f', b's', 0x58, 0x22];
+        ipfs_entry.extend_from_slice(&[0x12; 34]);
+        let solc_entry = [0x64, b's', b'o', b'l', b'c', 0x43, 0x00, 0x08, 0x1c];
+        let ipfs = with_length(&[&[0xa2][..], &ipfs_entry[..], &solc_entry[..]].concat());
+        let solc_08 = vec![
+            entry("ipfs", MetadataValueType::Bytes, 34),
+            entry("solc", MetadataValueType::Bytes, 3),
+        ];
+        assert!(is_strict_metadata_section(&ipfs));
+        assert_eq!(metadata_section_shape(&ipfs), Some(solc_08.clone()));
+        let separated = [&[0xfe][..], &ipfs[..]].concat();
+        assert_eq!(metadata_section_shape(&separated), Some(solc_08.clone()));
+        // The same entries in the other order: the shape keeps the order.
+        let swapped = with_length(&[&[0xa2][..], &solc_entry[..], &ipfs_entry[..]].concat());
+        assert_eq!(swapped.len(), ipfs.len());
+        assert!(is_strict_metadata_section(&swapped));
+        let mut reversed = solc_08;
+        reversed.reverse();
+        assert_eq!(metadata_section_shape(&swapped), Some(reversed));
+        // 0.5: {"bzzr0": <32 bytes>, "experimental": true}, and a prerelease's text "solc".
+        let mut bzzr = vec![0xa2, 0x65, b'b', b'z', b'z', b'r', b'0', 0x58, 0x20];
+        bzzr.extend_from_slice(&[0x11; 32]);
+        bzzr.push(0x6c);
+        bzzr.extend_from_slice(b"experimental");
+        bzzr.push(0xf5);
+        assert!(is_strict_metadata_section(&with_length(&bzzr)));
+        assert_eq!(
+            metadata_section_shape(&with_length(&bzzr)),
+            Some(vec![
+                entry("bzzr0", MetadataValueType::Bytes, 32),
+                entry("experimental", MetadataValueType::Bool, 0),
+            ])
+        );
+        let text = [
+            0xa1, 0x64, b's', b'o', b'l', b'c', 0x65, b'0', b'.', b'8', b'-', b'x',
+        ];
+        assert!(is_strict_metadata_section(&with_length(&text)));
+        assert_eq!(
+            metadata_section_shape(&with_length(&text)),
+            Some(vec![entry("solc", MetadataValueType::Text, 5)])
+        );
+        // A section that does not decode has no shape.
+        let padded = with_length(&[&[0xa1][..], &solc_entry[..], &[0x00][..]].concat());
+        assert!(!is_strict_metadata_section(&padded));
+        assert_eq!(metadata_section_shape(&padded), None);
+        assert_eq!(metadata_section_shape(&[0x00, 0x00]), None);
     }
 
     #[test]
