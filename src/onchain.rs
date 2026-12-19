@@ -65,7 +65,7 @@ use alloy::primitives::{Address, TxHash};
 use alloy::providers::Provider;
 use eyre::{Context, Result};
 
-use crate::contract_registry::{ContractArtifacts, ContractRegistry};
+use crate::contract_registry::{ContractArtifacts, ContractRegistry, SourceMatch};
 use crate::inspector::ExecutionData;
 use crate::recorder::EvmRecorder;
 use crate::replay::{
@@ -321,6 +321,7 @@ fn disassembly_artifacts(address: Address, bytecode: &[u8]) -> (ContractArtifact
         source_contents: vec![disassembly.listing],
         storage_layout: None,
         solidity_ast: None,
+        source_match: None,
     };
     (artifacts, disassembly.instructions)
 }
@@ -353,9 +354,8 @@ pub enum SourceOutcome {
         source_files: usize,
         /// A full match: the deployed code is the recompile byte for byte,
         /// its metadata section included (immutable values masked).
-        /// Otherwise a partial match: the two differ only in their metadata
-        /// sections, which have the same length and both decode as solc's
-        /// CBOR map (see [`compare_recompile`]).
+        /// Otherwise a partial match: the two differ only in the hash values
+        /// of their metadata sections (see [`compare_recompile`]).
         full: bool,
         /// Bytes of common prefix between recompiled and deployed code.
         prefix_match: usize,
@@ -392,6 +392,46 @@ pub enum SourceOutcome {
     /// were. Its disassembly listing is registered all the same, so its steps
     /// are in the container at instruction level.
     LookupCapped { limit: usize },
+}
+
+impl SourceOutcome {
+    /// The marker of how this address's registered recompile compares with its deployed
+    /// code: [`SourceMatch::Full`] or [`SourceMatch::Partial`] for
+    /// [`SourceOutcome::Mapped`], and [`SourceMatch::KeptMismatch`] for a
+    /// [`SourceOutcome::BytecodeMismatch`] that was kept. `None` when no recompile was
+    /// registered for the address.
+    pub fn source_match(&self) -> Option<SourceMatch> {
+        match self {
+            SourceOutcome::Mapped { full: true, .. } => Some(SourceMatch::Full),
+            SourceOutcome::Mapped { full: false, .. } => Some(SourceMatch::Partial),
+            SourceOutcome::BytecodeMismatch { kept: true, .. } => Some(SourceMatch::KeptMismatch),
+            SourceOutcome::BytecodeMismatch { kept: false, .. }
+            | SourceOutcome::NotVerified
+            | SourceOutcome::RecompileFailed { .. }
+            | SourceOutcome::Initcode { .. }
+            | SourceOutcome::NoCode
+            | SourceOutcome::LookupCapped { .. } => None,
+        }
+    }
+}
+
+/// The per-address source-match ledger of one recording: one
+/// `{"address": "0x…", "sourceMatch": "full" | "partial" | "kept-mismatch"}`
+/// object for every looked-up address whose recompile was registered, in
+/// lookup order. An address kept despite a mismatch is listed as
+/// `"kept-mismatch"`, so it is never mistaken for a mapped one.
+pub fn source_match_ledger(lookups: &[SourceLookup]) -> serde_json::Value {
+    lookups
+        .iter()
+        .filter_map(|lookup| {
+            lookup.outcome.source_match().map(|marker| {
+                serde_json::json!({
+                    "address": format!("{:#x}", lookup.address),
+                    "sourceMatch": marker,
+                })
+            })
+        })
+        .collect()
 }
 
 /// Inputs to [`record_onchain_transaction`].
@@ -1130,7 +1170,7 @@ async fn resolve_source_for_address<P: Provider>(
         );
     }
 
-    let (artifacts, immutables, metadata_section) =
+    let (mut artifacts, immutables, metadata_section) =
         match compile_cached(chain_id, source_address).await {
             Compiled::NotVerified => {
                 let instructions = fall_back(registry);
@@ -1163,6 +1203,11 @@ async fn resolve_source_for_address<P: Provider>(
     );
 
     if describes_deployed {
+        artifacts.source_match = Some(if full {
+            SourceMatch::Full
+        } else {
+            SourceMatch::Partial
+        });
         let outcome = SourceOutcome::Mapped {
             contract_name: artifacts.name.clone(),
             source_files: artifacts.source_paths.len(),
@@ -1179,6 +1224,7 @@ async fn resolve_source_for_address<P: Provider>(
     let recompiled_len = artifacts.runtime_bytecode.len();
     let mut instructions = None;
     if options.allow_source_mismatch {
+        artifacts.source_match = Some(SourceMatch::KeptMismatch);
         registry.register(address, artifacts);
     } else {
         instructions = fall_back(registry);
@@ -1245,7 +1291,13 @@ const PUSH32: u8 = 0x7f;
 /// long, inside the recompile's code (not its metadata section) and inside
 /// the deployed code, right after a PUSH32 opcode that starts an
 /// instruction of the recompile (not a 0x7f inside another PUSH's data),
-/// and disjoint from every other range. Returns the first violation found.
+/// all zero in the recompile, and disjoint from every other range. Returns
+/// the first violation found.
+///
+/// solc leaves an immutable's operand zero in the runtime code it emits and
+/// the constructor writes the value at deployment, so the recompile's bytes
+/// in a range are never a value to compare: a range that is not zero there
+/// is refused, so that no byte the recompile holds is left uncompared.
 fn check_immutable_ranges(
     recompiled: &[u8],
     deployed_len: usize,
@@ -1285,6 +1337,10 @@ fn check_immutable_ranges(
             return Err(format!(
                 "{range} is not the operand of a PUSH32 instruction in the recompile"
             ));
+        }
+        // In bounds: `start + len` is at most `recompiled.len()` by now.
+        if recompiled[start..start + len].iter().any(|&byte| byte != 0) {
+            return Err(format!("{range} is not zero in the recompile"));
         }
     }
 
@@ -1331,22 +1387,30 @@ fn check_immutable_ranges(
 ///      after it, filling the declared length exactly; and
 ///    - both maps have the same shape
 ///      ([`source_fetcher::metadata_section_shape`]): the same keys, in the
-///      same order, with values of the same types and the same lengths.
+///      same order, with values of the same types and the same lengths; and
+///    - every entry whose key is not a hash key
+///      ([`source_fetcher::METADATA_HASH_KEYS`]: `ipfs`, `bzzr0`, `bzzr1`)
+///      has the same value bytes in both maps, so a different compiler
+///      version (`solc`) or flag (`experimental`) is no match.
 ///
-///    Metadata hashes the source files and compiler settings, so two
-///    builds of the same code can differ there, but its length and the
-///    entries solc writes are fixed by the same settings. Without the
-///    length, decoding and shape rules, the bytes a partial match leaves
+///    The metadata hash covers the source files' names and settings that do
+///    not change the code, so two builds of the same code can differ there,
+///    but its length and the entries solc writes are fixed by the same
+///    settings. Without these rules, the bytes a partial match leaves
 ///    uncompared could be anything a two-byte length can declare. With
 ///    them, the only bytes left uncompared are the contents of the deployed
-///    map's values, such as the metadata hash and the compiler version.
+///    map's hash values.
 ///
 /// Anything else is not accepted: an empty recompile, one that is merely a
 /// prefix of the deployed code or longer than it, a `recompiled_metadata`
 /// that is not what [`source_fetcher::strip_cbor_metadata_len`] would cut
 /// off `recompiled` followed by it, and a recompile whose immutable ranges
 /// fail [`check_immutable_ranges`]. The ranges are never inside either
-/// metadata section, so the sections are compared unmasked.
+/// metadata section, so the sections are compared unmasked. The recompile's
+/// own bytes are never masked: [`check_immutable_ranges`] requires them to
+/// be zero inside every range. So every byte of the deployed code is
+/// compared with the recompile, is inside a checked range, or, in a partial
+/// match only, is inside the value of a hash key of the metadata map.
 fn compare_recompile(
     recompiled: &[u8],
     recompiled_metadata: &[u8],
@@ -1388,7 +1452,10 @@ fn match_recompile(
     compared: &[u8],
     prefix_match: usize,
 ) -> Result<bool, String> {
-    use crate::source_fetcher::{metadata_section_shape, strip_cbor_metadata_len};
+    use crate::source_fetcher::{
+        METADATA_HASH_KEYS, MetadataEntryShape, is_metadata_hash_key, metadata_section_entries,
+        strip_cbor_metadata_len,
+    };
 
     if recompiled.is_empty() {
         return Err("the recompile has no runtime code".to_string());
@@ -1444,14 +1511,18 @@ fn match_recompile(
             recompiled_metadata.len()
         ));
     }
-    let Some(deployed_shape) = metadata_section_shape(deployed_metadata) else {
+    let Some(deployed_entries) = metadata_section_entries(deployed_metadata) else {
         return Err("the deployed metadata section does not decode as solc's CBOR map".to_string());
     };
-    let Some(recompiled_shape) = metadata_section_shape(recompiled_metadata) else {
+    let Some(recompiled_entries) = metadata_section_entries(recompiled_metadata) else {
         return Err(
             "the recompile's metadata section does not decode as solc's CBOR map".to_string(),
         );
     };
+    let deployed_shape: Vec<MetadataEntryShape<'_>> =
+        deployed_entries.iter().map(|entry| entry.shape).collect();
+    let recompiled_shape: Vec<MetadataEntryShape<'_>> =
+        recompiled_entries.iter().map(|entry| entry.shape).collect();
     if deployed_shape != recompiled_shape {
         return Err(format!(
             "the deployed metadata map's entries differ from the recompile's in their keys, \
@@ -1459,6 +1530,19 @@ fn match_recompile(
             describe_metadata_shape(&deployed_shape),
             describe_metadata_shape(&recompiled_shape)
         ));
+    }
+    // The shapes are equal, so the entries pair up key by key.
+    for (deployed_entry, recompiled_entry) in deployed_entries.iter().zip(&recompiled_entries) {
+        let key = deployed_entry.shape.key;
+        if !is_metadata_hash_key(key) && deployed_entry.value != recompiled_entry.value {
+            return Err(format!(
+                "the deployed metadata map's {key:?} value differs from the recompile's: \
+                 {:02x?} against {:02x?}; only the values of {} may differ",
+                deployed_entry.value,
+                recompiled_entry.value,
+                METADATA_HASH_KEYS.join(", ")
+            ));
+        }
     }
     Ok(false)
 }
@@ -2462,27 +2546,281 @@ mod tests {
             assert_shape_refused(&map, "values of other lengths");
         }
 
-        #[test]
-        fn a_metadata_map_of_the_same_shape_with_other_values_is_a_partial_match() {
-            // {"ipfs": <34 other bytes>, "solc": <3 other bytes>}: another
-            // hash and another compiler version, in the recompile's shape.
-            let mut map = solc_map(0x56, 34);
-            let version = map.len() - 3;
-            assert_eq!(map[version - 1], 0x43);
-            map[version..].copy_from_slice(&[0x00, 0x08, 0x1e]);
-            let (deployed, own_tail) = deployed_with_map(&map, "other values");
+        /// `map` (laid out as [`solc_map`]'s) with its `solc` value replaced
+        /// by the three bytes of `version`.
+        fn with_version(map: &[u8], version: [u8; 3]) -> Vec<u8> {
+            let mut map = map.to_vec();
+            let head = map.len() - 4;
+            assert_eq!(
+                &map[head - 5..head + 1],
+                &[0x64, b's', b'o', b'l', b'c', 0x43],
+                "the map does not end in a 3-byte `solc` value"
+            );
+            map[head + 1..].copy_from_slice(&version);
+            map
+        }
+
+        /// A CBOR map `{key: <32 bytes, each hash>, "solc": <3 bytes>}`, as
+        /// solc writes it with a Swarm hash (`bzzr0`, `bzzr1`). `key` must
+        /// be shorter than 24 bytes.
+        fn swarm_map(key: &str, hash: u8) -> Vec<u8> {
+            assert!(key.len() < 24);
+            let mut map = vec![0xa2, 0x60 + key.len() as u8];
+            map.extend_from_slice(key.as_bytes());
+            map.extend_from_slice(&[0x58, 0x20]);
+            map.extend_from_slice(&[hash; 32]);
+            map.extend_from_slice(&[0x64, b's', b'o', b'l', b'c', 0x43, 0x00, 0x08, 0x1c]);
+            map
+        }
+
+        /// A CBOR map `{"ipfs": <34 bytes, each hash>, "experimental":
+        /// experimental, "solc": <3 bytes>}`, as solc writes it for code
+        /// that uses an experimental feature.
+        fn flagged_map(hash: u8, experimental: bool) -> Vec<u8> {
+            let mut map = vec![0xa3, 0x64, b'i', b'p', b'f', b's', 0x58, 0x22];
+            map.extend_from_slice(&[hash; 34]);
+            map.push(0x6c);
+            map.extend_from_slice(b"experimental");
+            map.push(if experimental { 0xf5 } else { 0xf4 });
+            map.extend_from_slice(&[0x64, b's', b'o', b'l', b'c', 0x43, 0x00, 0x08, 0x1c]);
+            map
+        }
+
+        /// Deployed code that is [`CODE`], the INVALID byte and a section
+        /// holding `deployed_map`, with the recompile's own metadata (the
+        /// INVALID byte and a section holding `own_map`): `(deployed,
+        /// own_tail)`.
+        ///
+        /// The guards establish that the two maps pass every partial-match
+        /// rule but the comparison of their values: the sections differ,
+        /// have the same length and declare the same map length, both
+        /// decode strictly, and both maps have the same shape. Comparing
+        /// keys, order, value types and value lengths alone, such a
+        /// recompile is a partial match.
+        fn same_shape_maps(deployed_map: &[u8], own_map: &[u8], what: &str) -> (Vec<u8>, Vec<u8>) {
+            use crate::source_fetcher::{is_strict_metadata_section, metadata_section_shape};
+
+            let own_tail = separated(&section_of(own_map));
+            let deployed_tail = separated(&section_of(deployed_map));
+            assert_eq!(
+                deployed_tail.len(),
+                own_tail.len(),
+                "{what}: the fixture's sections differ in length"
+            );
+            assert_eq!(
+                deployed_tail[deployed_tail.len() - 2..],
+                own_tail[own_tail.len() - 2..]
+            );
+            assert_ne!(
+                deployed_tail, own_tail,
+                "{what}: the fixture's maps are equal"
+            );
+            assert!(
+                is_strict_metadata_section(&deployed_tail),
+                "{what}: the fixture's deployed section does not decode strictly"
+            );
+            assert!(
+                is_strict_metadata_section(&own_tail),
+                "{what}: the fixture's own section does not decode strictly"
+            );
+            assert_eq!(
+                metadata_section_shape(&deployed_tail),
+                metadata_section_shape(&own_tail),
+                "{what}: the fixture's maps differ in shape"
+            );
+            let deployed = followed_by(&CODE, &deployed_tail);
+            assert_eq!(metadata_tail(&deployed), deployed_tail.as_slice());
+            (deployed, own_tail)
+        }
+
+        /// Asserts that a recompile with `own_map` is refused against
+        /// [`same_shape_maps`] of `deployed_map`, and refused for the value
+        /// of `key`.
+        fn assert_value_refused(deployed_map: &[u8], own_map: &[u8], key: &str, what: &str) {
+            let (deployed, own_tail) = same_shape_maps(deployed_map, own_map, what);
+            let comparison = compare_recompile(&CODE, &own_tail, &deployed, &[]);
+            assert_eq!(comparison.prefix_match, CODE.len());
+            assert!(
+                !comparison.describes_deployed,
+                "{what}: a deployed metadata map whose {key:?} value differs was accepted as \
+                 a partial match"
+            );
+            assert!(
+                comparison
+                    .mismatch
+                    .as_deref()
+                    .is_some_and(|reason| reason.contains(&format!("{key:?} value differs"))),
+                "{what}: refused for another reason: {:?}",
+                comparison.mismatch
+            );
+        }
+
+        /// Asserts that a recompile with `own_map` is a partial match
+        /// against [`same_shape_maps`] of `deployed_map`.
+        fn assert_partial_match(deployed_map: &[u8], own_map: &[u8], what: &str) {
+            let (deployed, own_tail) = same_shape_maps(deployed_map, own_map, what);
             let comparison = compare_recompile(&CODE, &own_tail, &deployed, &[]);
             assert_eq!(comparison.prefix_match, CODE.len());
             assert!(
                 comparison.describes_deployed,
-                "a deployed metadata map of the recompile's shape was refused: {:?}",
+                "{what}: a deployed metadata map differing only in its hash was refused: {:?}",
                 comparison.mismatch
             );
             assert!(
                 !comparison.full,
-                "a recompile with other metadata values was taken as a full match"
+                "{what}: a recompile with another hash was taken as a full match"
             );
             assert_eq!(comparison.mismatch, None);
+        }
+
+        #[test]
+        fn a_metadata_map_with_another_compiler_version_is_not_accepted() {
+            // The recompile's {"ipfs": <34 bytes>, "solc": 0.8.28}, against
+            // a deployed map built by 0.8.30: with the same hash, and with
+            // another hash as well.
+            let own = solc_map(0x12, 34);
+            assert_eq!(&own[own.len() - 3..], &[0x00, 0x08, 0x1c]);
+            for (deployed, what) in [
+                (
+                    with_version(&solc_map(0x12, 34), [0x00, 0x08, 0x1e]),
+                    "another compiler version, the same hash",
+                ),
+                (
+                    with_version(&solc_map(0x56, 34), [0x00, 0x08, 0x1e]),
+                    "another compiler version and another hash",
+                ),
+            ] {
+                assert_value_refused(&deployed, &own, "solc", what);
+            }
+        }
+
+        #[test]
+        fn a_metadata_map_differing_only_in_a_boolean_is_not_accepted() {
+            // {"ipfs": <34 bytes>, "experimental": true|false, "solc": ...}:
+            // the same hash and version, the flag flipped, both ways.
+            for (deployed, own, what) in [
+                (true, false, "experimental: true against false"),
+                (false, true, "experimental: false against true"),
+            ] {
+                assert_value_refused(
+                    &flagged_map(0x12, deployed),
+                    &flagged_map(0x12, own),
+                    "experimental",
+                    what,
+                );
+            }
+        }
+
+        #[test]
+        fn a_metadata_map_differing_in_a_key_that_is_not_a_hash_key_is_not_accepted() {
+            // {"ipfx": <34 bytes>, "solc": ...} in both maps, with other
+            // 34-byte values: only the values of `ipfs`, `bzzr0` and `bzzr1`
+            // may differ, whatever a key's value looks like.
+            let renamed = |hash| {
+                let mut map = solc_map(hash, 34);
+                assert_eq!(&map[1..6], &[0x64, b'i', b'p', b'f', b's']);
+                map[5] = b'x';
+                map
+            };
+            assert_value_refused(&renamed(0x56), &renamed(0x12), "ipfx", "a key named ipfx");
+        }
+
+        #[test]
+        fn a_metadata_map_differing_only_in_its_hash_is_a_partial_match() {
+            assert_partial_match(&solc_map(0x56, 34), &solc_map(0x12, 34), "ipfs");
+            assert_partial_match(
+                &swarm_map("bzzr0", 0x56),
+                &swarm_map("bzzr0", 0x12),
+                "bzzr0",
+            );
+            assert_partial_match(
+                &swarm_map("bzzr1", 0x56),
+                &swarm_map("bzzr1", 0x12),
+                "bzzr1",
+            );
+            // The same flag in both maps: only the hash differs.
+            assert_partial_match(
+                &flagged_map(0x56, true),
+                &flagged_map(0x12, true),
+                "ipfs, with the same flag",
+            );
+        }
+
+        #[test]
+        fn a_recompile_metadata_section_not_declared_by_its_own_length_is_not_accepted() {
+            // The recompile's own section, with length bytes declaring one
+            // byte less, or one byte more, than its map. The deployed code
+            // is the recompile followed by that section byte for byte, so
+            // only the check of the recompile's own section refuses it.
+            let map = solc_map(0x12, 34);
+            for declared in [map.len() - 1, map.len() + 1] {
+                let mut own_tail = separated(&map);
+                own_tail.extend_from_slice(&(declared as u16).to_be_bytes());
+                let deployed = followed_by(&CODE, &own_tail);
+                assert_eq!(
+                    declared_section_len(&deployed),
+                    None,
+                    "the fixture's length bytes declare a section"
+                );
+                let comparison = compare_recompile(&CODE, &own_tail, &deployed, &[]);
+                assert_eq!(comparison.prefix_match, CODE.len());
+                assert!(
+                    !comparison.describes_deployed,
+                    "a recompile whose metadata section declares {declared} map bytes of {} \
+                     was accepted",
+                    map.len()
+                );
+                assert!(
+                    comparison.mismatch.as_deref().is_some_and(
+                        |reason| reason.contains("not the one its runtime code declares")
+                    ),
+                    "refused for another reason: {:?}",
+                    comparison.mismatch
+                );
+            }
+        }
+
+        #[test]
+        fn a_recompile_metadata_section_that_does_not_decode_is_not_a_partial_match() {
+            // The recompile's own section is declared correctly but holds a
+            // map with four bytes after it; the deployed section is the
+            // well-formed solc map of the same length.
+            let mut padded = solc_map(0x12, 30);
+            padded.extend_from_slice(&[0x00; 4]);
+            let own_tail = separated(&section_of(&padded));
+            let deployed = with_metadata(&CODE);
+            let deployed_tail = metadata_tail(&deployed);
+            assert_eq!(own_tail.len(), deployed_tail.len());
+            assert_eq!(
+                own_tail[own_tail.len() - 2..],
+                deployed_tail[deployed_tail.len() - 2..]
+            );
+            assert_ne!(own_tail.as_slice(), deployed_tail);
+            // It is the section the recompile's code followed by it declares.
+            assert_eq!(
+                metadata_tail(&followed_by(&CODE, &own_tail)),
+                own_tail.as_slice()
+            );
+            assert!(!crate::source_fetcher::is_strict_metadata_section(
+                &own_tail
+            ));
+            assert!(crate::source_fetcher::is_strict_metadata_section(
+                deployed_tail
+            ));
+
+            let comparison = compare_recompile(&CODE, &own_tail, &deployed, &[]);
+            assert_eq!(comparison.prefix_match, CODE.len());
+            assert!(
+                !comparison.describes_deployed,
+                "a recompile whose own metadata section does not decode was accepted"
+            );
+            assert!(
+                comparison.mismatch.as_deref().is_some_and(
+                    |reason| reason.contains("recompile's metadata section does not decode")
+                ),
+                "refused for another reason: {:?}",
+                comparison.mismatch
+            );
         }
 
         /// `PUSH32 <32 zero bytes>`, `PUSH1 0`, `MSTORE`, `STOP`: a recompile
@@ -2641,6 +2979,38 @@ mod tests {
         }
 
         #[test]
+        fn an_immutable_range_that_is_not_zero_in_the_recompile_is_not_accepted() {
+            // The recompile holds 0xab in its immutable's operand, where solc
+            // emits zeros, and the deployed code holds 0xab or 0xcd there.
+            let zeroed = one_immutable();
+            let recompiled = set_at_deployment(&zeroed, 1, 32, 0xab);
+            for value in [0xab, 0xcd] {
+                let deployed = with_metadata(&set_at_deployment(&zeroed, 1, 32, value));
+                let metadata = metadata_tail(&deployed);
+                // A zero recompile is accepted against the same deployed
+                // code with the range masked, so the range itself is valid
+                // and only the recompile's own bytes in it can decide.
+                let zero = compare_recompile(&zeroed, metadata, &deployed, &[(1, 32)]);
+                assert!(zero.describes_deployed, "{value:#x}: {:?}", zero.mismatch);
+
+                let comparison = compare_recompile(&recompiled, metadata, &deployed, &[(1, 32)]);
+                assert!(
+                    !comparison.describes_deployed,
+                    "{value:#x}: a recompile holding non-zero bytes in an immutable range \
+                     was accepted"
+                );
+                assert!(
+                    comparison
+                        .mismatch
+                        .as_deref()
+                        .is_some_and(|reason| reason.contains("is not zero in the recompile")),
+                    "{value:#x}: refused for another reason: {:?}",
+                    comparison.mismatch
+                );
+            }
+        }
+
+        #[test]
         fn a_kept_mismatch_is_not_counted_as_mapped() {
             let mapped = SourceOutcome::Mapped {
                 contract_name: "Recompiled".to_string(),
@@ -2673,6 +3043,62 @@ mod tests {
             assert!(!kept_unverified(&dropped));
         }
 
+        #[test]
+        fn each_outcome_has_its_own_source_match_marker_in_the_ledger() {
+            let mapped = |full| SourceOutcome::Mapped {
+                contract_name: "Recompiled".to_string(),
+                source_files: 1,
+                full,
+                prefix_match: CODE.len(),
+                deployed_len: CODE.len(),
+                ast: false,
+                storage_layout: false,
+            };
+            let mismatch = |kept| SourceOutcome::BytecodeMismatch {
+                reason: "the recompile differs from the deployed code at byte 3".to_string(),
+                prefix_match: 3,
+                recompiled_len: CODE.len() - 3,
+                deployed_len: CODE.len(),
+                kept,
+            };
+            let outcomes = [
+                (mapped(true), Some(SourceMatch::Full)),
+                (mapped(false), Some(SourceMatch::Partial)),
+                (mismatch(true), Some(SourceMatch::KeptMismatch)),
+                (mismatch(false), None),
+                (SourceOutcome::NotVerified, None),
+                (
+                    SourceOutcome::RecompileFailed {
+                        reason: "no solc".to_string(),
+                        solc: String::new(),
+                    },
+                    None,
+                ),
+                (SourceOutcome::Initcode { bytes: 3 }, None),
+                (SourceOutcome::NoCode, None),
+                (SourceOutcome::LookupCapped { limit: 1 }, None),
+            ];
+            let mut lookups = Vec::new();
+            for (index, (outcome, marker)) in outcomes.into_iter().enumerate() {
+                assert_eq!(outcome.source_match(), marker, "{outcome:?}");
+                lookups.push(SourceLookup {
+                    address: Address::from([index as u8 + 1; 20]),
+                    outcome,
+                    disassembly_instructions: None,
+                });
+            }
+            // Only the three registered recompiles are listed, each with its
+            // own marker, in lookup order.
+            assert_eq!(
+                source_match_ledger(&lookups),
+                serde_json::json!([
+                    {"address": format!("{:#x}", Address::from([1u8; 20])), "sourceMatch": "full"},
+                    {"address": format!("{:#x}", Address::from([2u8; 20])), "sourceMatch": "partial"},
+                    {"address": format!("{:#x}", Address::from([3u8; 20])), "sourceMatch": "kept-mismatch"},
+                ])
+            );
+        }
+
         /// Place `runtime_bytecode`, with `metadata_section` cut off it, in
         /// the compile cache as the recompile of `address` on `chain_id`,
         /// where `resolve_source_for_address` finds it before it would ask
@@ -2692,6 +3118,7 @@ mod tests {
                 source_contents: vec![String::new()],
                 storage_layout: None,
                 solidity_ast: None,
+                source_match: None,
             };
             COMPILED
                 .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
@@ -2714,6 +3141,15 @@ mod tests {
             address: Address,
             code: &[u8],
         ) -> (alloy::node_bindings::AnvilInstance, u64) {
+            chain_with_codes(&[(address, code)]).await
+        }
+
+        /// A fresh anvil node with each `(address, code)` pair's code at its
+        /// address in a mined block. Returns the node (which stops when
+        /// dropped) and the block whose state holds the code.
+        async fn chain_with_codes(
+            codes: &[(Address, &[u8])],
+        ) -> (alloy::node_bindings::AnvilInstance, u64) {
             let anvil_on_path = std::process::Command::new("anvil")
                 .arg("--version")
                 .output()
@@ -2727,25 +3163,29 @@ mod tests {
             let anvil = crate::anvil_node::spawn(alloy::node_bindings::Anvil::new())
                 .expect("anvil should start");
             let provider = build_provider(&anvil.endpoint()).expect("provider for anvil");
-            provider
-                .anvil_set_code(address, alloy::primitives::Bytes::copy_from_slice(code))
-                .await
-                .expect("anvil_setCode");
+            for &(address, code) in codes {
+                provider
+                    .anvil_set_code(address, alloy::primitives::Bytes::copy_from_slice(code))
+                    .await
+                    .expect("anvil_setCode");
+            }
             provider
                 .anvil_mine(Some(1), None)
                 .await
                 .expect("anvil_mine");
             let block = provider.get_block_number().await.expect("block number");
-            let served = provider
-                .get_code_at(address)
-                .block_id(block.into())
-                .await
-                .expect("eth_getCode");
-            assert_eq!(
-                served.to_vec(),
-                code.to_vec(),
-                "the chain serves the code it was given"
-            );
+            for &(address, code) in codes {
+                let served = provider
+                    .get_code_at(address)
+                    .block_id(block.into())
+                    .await
+                    .expect("eth_getCode");
+                assert_eq!(
+                    served.to_vec(),
+                    code.to_vec(),
+                    "the chain serves the code it was given"
+                );
+            }
             (anvil, block)
         }
 
@@ -2861,6 +3301,83 @@ mod tests {
                     .get(&address)
                     .map(|a| a.runtime_bytecode.as_slice()),
                 Some(CODE.as_slice())
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn each_registered_recompile_carries_its_source_match() {
+            let deployed = with_metadata(&CODE);
+            let full = Address::from([0x5cu8; 20]);
+            let partial = Address::from([0x5du8; 20]);
+            let kept = Address::from([0x5eu8; 20]);
+            let code: &[u8] = &deployed;
+            let (anvil, block) =
+                chain_with_codes(&[(full, code), (partial, code), (kept, code)]).await;
+            let provider = build_provider(&anvil.endpoint()).expect("provider for anvil");
+            // The recompile with the deployed code's own metadata, with
+            // other metadata, and cut short.
+            seed_recompile(
+                anvil.chain_id(),
+                full,
+                CODE.to_vec(),
+                metadata_tail(&deployed).to_vec(),
+            );
+            seed_recompile(
+                anvil.chain_id(),
+                partial,
+                CODE.to_vec(),
+                separated(&other_metadata_section()),
+            );
+            seed_recompile(
+                anvil.chain_id(),
+                kept,
+                CODE[..CODE.len() - 3].to_vec(),
+                metadata_tail(&deployed).to_vec(),
+            );
+
+            let mut options = OnchainOptions::new(anvil.endpoint(), TxHash::ZERO, PathBuf::new());
+            options.allow_source_mismatch = true;
+            let mut registry = ContractRegistry::new();
+            let mut lookups = Vec::new();
+            for (address, marker) in [
+                (full, SourceMatch::Full),
+                (partial, SourceMatch::Partial),
+                (kept, SourceMatch::KeptMismatch),
+            ] {
+                let (outcome, listing) = resolve_source_for_address(
+                    &provider,
+                    address,
+                    anvil.chain_id(),
+                    block,
+                    &options,
+                    true,
+                    &mut registry,
+                )
+                .await;
+                assert!(listing.is_none(), "{address}: a listing was registered");
+                assert_eq!(
+                    outcome.source_match(),
+                    Some(marker),
+                    "{address}: {outcome:?}"
+                );
+                assert_eq!(
+                    registry.get(&address).map(|a| a.source_match),
+                    Some(Some(marker)),
+                    "{address}: the registered artifacts carry another marker"
+                );
+                lookups.push(SourceLookup {
+                    address,
+                    outcome,
+                    disassembly_instructions: listing,
+                });
+            }
+            assert_eq!(
+                source_match_ledger(&lookups),
+                serde_json::json!([
+                    {"address": format!("{full:#x}"), "sourceMatch": "full"},
+                    {"address": format!("{partial:#x}"), "sourceMatch": "partial"},
+                    {"address": format!("{kept:#x}"), "sourceMatch": "kept-mismatch"},
+                ])
             );
         }
     }

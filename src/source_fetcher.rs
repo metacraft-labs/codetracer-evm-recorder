@@ -436,11 +436,43 @@ pub struct MetadataEntryShape<'a> {
     pub value_len: usize,
 }
 
+/// One entry of a metadata map as [`metadata_section_entries`] decodes it: its shape and the
+/// bytes of its value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MetadataEntry<'a> {
+    /// The key, the type of the value and the length of its content.
+    pub shape: MetadataEntryShape<'a>,
+    /// The value's content: a string's bytes, without its CBOR head, or a boolean's one head
+    /// byte (0xf4 for `false`, 0xf5 for `true`).
+    pub value: &'a [u8],
+}
+
+/// The keys whose values solc writes as a hash of the metadata JSON: `ipfs` (an IPFS
+/// multihash), and `bzzr0` and `bzzr1` (Swarm hashes, solc before 0.6.0). See
+/// <https://docs.soliditylang.org/en/latest/metadata.html#encoding-of-the-metadata-hash-in-the-bytecode>.
+/// Two builds of the same code may differ in these values, because the metadata JSON also
+/// records the source files' names and settings that do not change the code. Every other
+/// entry, such as `solc` (the compiler version) or `experimental`, describes the build itself.
+pub const METADATA_HASH_KEYS: [&str; 3] = ["ipfs", "bzzr0", "bzzr1"];
+
+/// Whether `key` is one of [`METADATA_HASH_KEYS`].
+pub fn is_metadata_hash_key(key: &str) -> bool {
+    METADATA_HASH_KEYS.contains(&key)
+}
+
 /// The shape of the map in `section`, or `None` when `section` is not a metadata section that
 /// [`is_strict_metadata_section`] accepts: the map's entries in the order they are written,
 /// each with its key, the type of its value and the length of its value. Two maps with the
 /// same shape differ at most in the bytes of their values.
 pub fn metadata_section_shape(section: &[u8]) -> Option<Vec<MetadataEntryShape<'_>>> {
+    metadata_section_entries(section)
+        .map(|entries| entries.into_iter().map(|entry| entry.shape).collect())
+}
+
+/// The entries of the map in `section`, in the order they are written, each with its shape
+/// and its value's bytes, or `None` when `section` is not a metadata section that
+/// [`is_strict_metadata_section`] accepts.
+pub fn metadata_section_entries(section: &[u8]) -> Option<Vec<MetadataEntry<'_>>> {
     let (body, length) = section.split_last_chunk::<2>()?;
     let declared = u16::from_be_bytes(*length) as usize;
     if declared == 0 {
@@ -457,14 +489,14 @@ pub fn metadata_section_shape(section: &[u8]) -> Option<Vec<MetadataEntryShape<'
 }
 
 /// Decode `bytes` as exactly one metadata map (see [`is_strict_metadata_section`]), and
-/// return its entries' shapes in the order they are written, or `None`.
-fn decode_metadata_map(bytes: &[u8]) -> Option<Vec<MetadataEntryShape<'_>>> {
+/// return its entries in the order they are written, or `None`.
+fn decode_metadata_map(bytes: &[u8]) -> Option<Vec<MetadataEntry<'_>>> {
     let mut reader = CborReader { bytes, pos: 0 };
     let (major, entries) = reader.head()?;
     if major != 5 {
         return None;
     }
-    let mut shape: Vec<MetadataEntryShape<'_>> = Vec::new();
+    let mut decoded: Vec<MetadataEntry<'_>> = Vec::new();
     for _ in 0..entries {
         // Every iteration consumes at least one byte or fails, so a huge declared count ends
         // at the end of `bytes`.
@@ -473,15 +505,12 @@ fn decode_metadata_map(bytes: &[u8]) -> Option<Vec<MetadataEntryShape<'_>>> {
             return None;
         }
         let key = std::str::from_utf8(reader.take(len)?).ok()?;
-        if shape.iter().any(|entry| entry.key == key) {
+        if decoded.iter().any(|entry| entry.shape.key == key) {
             return None;
         }
-        let (value_type, value_len) = match reader.peek()? {
-            // `false`, `true`.
-            0xf4 | 0xf5 => {
-                reader.pos += 1;
-                (MetadataValueType::Bool, 0)
-            }
+        let (value_type, value) = match reader.peek()? {
+            // `false`, `true`: the value is the head byte.
+            0xf4 | 0xf5 => (MetadataValueType::Bool, reader.take(1)?),
             _ => {
                 // A byte string or a text string.
                 let (major, len) = reader.head()?;
@@ -494,16 +523,24 @@ fn decode_metadata_map(bytes: &[u8]) -> Option<Vec<MetadataEntryShape<'_>>> {
                 if value_type == MetadataValueType::Text {
                     std::str::from_utf8(value).ok()?;
                 }
-                (value_type, value.len())
+                (value_type, value)
             }
         };
-        shape.push(MetadataEntryShape {
-            key,
-            value_type,
-            value_len,
+        decoded.push(MetadataEntry {
+            shape: MetadataEntryShape {
+                key,
+                value_type,
+                // A boolean's value is its head byte, and has no content length.
+                value_len: if value_type == MetadataValueType::Bool {
+                    0
+                } else {
+                    value.len()
+                },
+            },
+            value,
         });
     }
-    (reader.pos == bytes.len()).then_some(shape)
+    (reader.pos == bytes.len()).then_some(decoded)
 }
 
 /// A cursor over CBOR bytes for [`decode_metadata_map`].
@@ -1014,6 +1051,8 @@ pub fn compile_sourcify_bundle_with_immutables(
             source_contents,
             storage_layout,
             solidity_ast,
+            // Set when the recompile is compared with deployed code.
+            source_match: None,
         },
         immutables,
         metadata_section,
@@ -1563,6 +1602,56 @@ mod tests {
         assert!(!is_strict_metadata_section(&padded));
         assert_eq!(metadata_section_shape(&padded), None);
         assert_eq!(metadata_section_shape(&[0x00, 0x00]), None);
+    }
+
+    #[test]
+    fn metadata_section_entries_carry_each_value() {
+        // 0.8: {"ipfs": <34 bytes>, "experimental": true, "solc": <3 bytes>}.
+        let mut map = vec![0xa3, 0x64, b'i', b'p', b'f', b's', 0x58, 0x22];
+        map.extend_from_slice(&[0x12; 34]);
+        map.push(0x6c);
+        map.extend_from_slice(b"experimental");
+        map.push(0xf5);
+        map.extend_from_slice(&[0x64, b's', b'o', b'l', b'c', 0x43, 0x00, 0x08, 0x1c]);
+        let section = with_length(&map);
+        let entries = metadata_section_entries(&section).expect("the section decodes");
+        let values: Vec<(&str, &[u8])> = entries
+            .iter()
+            .map(|entry| (entry.shape.key, entry.value))
+            .collect();
+        assert_eq!(
+            values,
+            vec![
+                ("ipfs", &[0x12; 34][..]),
+                ("experimental", &[0xf5][..]),
+                ("solc", &[0x00, 0x08, 0x1c][..]),
+            ]
+        );
+        // The entries' shapes are the section's shape.
+        assert_eq!(
+            Some(entries.iter().map(|entry| entry.shape).collect::<Vec<_>>()),
+            metadata_section_shape(&section)
+        );
+        // `false` is its own head byte, and the shape does not tell the two apart.
+        let mut unset = map.clone();
+        let flag = unset
+            .iter()
+            .position(|&byte| byte == 0xf5)
+            .expect("the flag");
+        unset[flag] = 0xf4;
+        let unset_section = with_length(&unset);
+        let unset_entries = metadata_section_entries(&unset_section).expect("the section decodes");
+        assert_eq!(unset_entries[1].value, &[0xf4][..]);
+        assert_eq!(unset_entries[1].shape, entries[1].shape);
+        // A section that does not decode has no entries.
+        assert_eq!(metadata_section_entries(&[0x00, 0x00]), None);
+        // Only the three hash keys are hash keys.
+        for key in ["ipfs", "bzzr0", "bzzr1"] {
+            assert!(is_metadata_hash_key(key), "{key}");
+        }
+        for key in ["solc", "experimental", "ipfx", "IPFS", ""] {
+            assert!(!is_metadata_hash_key(key), "{key}");
+        }
     }
 
     #[test]

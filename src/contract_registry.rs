@@ -36,6 +36,40 @@ pub struct ContractArtifacts {
     pub storage_layout: Option<StorageLayout>,
     /// Optional Solidity AST (for local variable reconstruction).
     pub solidity_ast: Option<SolidityAst>,
+    /// How the recompiled code compares with the code deployed at the address these
+    /// artifacts are registered for, when they are a recompile of verified source checked
+    /// against deployed code. `None` for anything else, such as a disassembly listing or a
+    /// contract compiled from local source.
+    pub source_match: Option<SourceMatch>,
+}
+
+/// How a recompile of verified source compares with the code deployed at its address, as
+/// recorded with the artifacts registered for that address and in the run's ledger.
+///
+/// Serialized as `"full"`, `"partial"` and `"kept-mismatch"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SourceMatch {
+    /// The deployed code is the recompile byte for byte, its metadata section included
+    /// (immutable values masked).
+    Full,
+    /// The deployed code is the recompile except for the hash values in its metadata
+    /// section.
+    Partial,
+    /// The recompile does not describe the deployed code, and was registered anyway because
+    /// the caller asked to keep mismatches. Its source lines may be wrong.
+    KeptMismatch,
+}
+
+impl SourceMatch {
+    /// The marker as it is serialized: `"full"`, `"partial"` or `"kept-mismatch"`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SourceMatch::Full => "full",
+            SourceMatch::Partial => "partial",
+            SourceMatch::KeptMismatch => "kept-mismatch",
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -175,6 +209,22 @@ mod tests {
             source_contents: vec![format!("// {}", name)],
             storage_layout: None,
             solidity_ast: None,
+            source_match: None,
+        }
+    }
+
+    #[test]
+    fn source_match_markers_serialize_as_their_names() {
+        for (marker, name) in [
+            (SourceMatch::Full, "full"),
+            (SourceMatch::Partial, "partial"),
+            (SourceMatch::KeptMismatch, "kept-mismatch"),
+        ] {
+            assert_eq!(marker.as_str(), name);
+            assert_eq!(
+                serde_json::to_value(marker).expect("a marker serializes"),
+                serde_json::Value::String(name.to_string())
+            );
         }
     }
 

@@ -499,6 +499,9 @@ fn render_recording(recording: &onchain::OnchainRecording) -> String {
     );
     for lookup in &recording.source_lookups {
         let mut line = format!("  {} {}", lookup.address, describe_source(&lookup.outcome));
+        if let Some(marker) = lookup.outcome.source_match() {
+            line.push_str(&format!(" [source match: {}]", marker.as_str()));
+        }
         if let Some(instructions) = lookup.disassembly_instructions {
             line.push_str(&format!(
                 "; registered a {instructions}-instruction disassembly listing, \
@@ -597,6 +600,9 @@ async fn trace_block(args: TraceBlockArgs) -> Result<()> {
                     // Addresses whose recompile does NOT describe the deployed code but was
                     // kept under --allow-source-mismatch; never counted in mappedAddresses.
                     "unverifiedKeptAddresses": rec.unverified_kept_addresses,
+                    // Every address whose recompile was registered, with how it compares
+                    // with the deployed code: "full", "partial" or "kept-mismatch".
+                    "sourceMatches": onchain::source_match_ledger(&rec.source_lookups),
                     "lookedUpAddresses": rec.source_lookups.len(),
                     "report": report_path.file_name().map(|n| n.to_string_lossy().to_string()),
                 })
@@ -656,7 +662,7 @@ fn describe_source(outcome: &onchain::SourceOutcome) -> String {
             if *full {
                 "full match"
             } else {
-                "partial match, the metadata section differs"
+                "partial match, the metadata hash differs"
             },
             if *ast { "AST" } else { "no AST" },
             if *storage_layout {
