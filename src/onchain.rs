@@ -733,9 +733,7 @@ async fn record_replayed(
             &mut registry,
         )
         .await;
-        if matches!(outcome, SourceOutcome::Mapped { .. })
-            || matches!(outcome, SourceOutcome::BytecodeMismatch { kept: true, .. })
-        {
+        if counts_as_mapped(&outcome) {
             mapped += 1;
         }
         lookups.push(SourceLookup {
@@ -882,6 +880,12 @@ async fn record_replayed(
         steps_on_source,
         steps_on_listing,
     })
+}
+
+/// Whether an address's outcome counts towards [`OnchainRecording::mapped_addresses`].
+fn counts_as_mapped(outcome: &SourceOutcome) -> bool {
+    matches!(outcome, SourceOutcome::Mapped { .. })
+        || matches!(outcome, SourceOutcome::BytecodeMismatch { kept: true, .. })
 }
 
 /// What Sourcify and solc made of one address: no verified source, a failure with its reason,
@@ -1117,7 +1121,7 @@ async fn resolve_source_for_address<P: Provider>(
     let RecompileComparison {
         prefix_match,
         describes_deployed,
-    } = compare_recompile(&artifacts.runtime_bytecode, &deployed, &immutables);
+    } = compare_recompile(&artifacts.runtime_bytecode, &[], &deployed, &immutables);
 
     if describes_deployed {
         let outcome = SourceOutcome::Mapped {
@@ -1202,8 +1206,12 @@ fn mask_immutables(deployed: &[u8], immutables: &[(usize, usize)]) -> Vec<u8> {
 /// source map, AST and storage layout to code it does not contain. An empty
 /// recompile is never accepted, and neither is one longer than the deployed
 /// code.
+///
+/// `_recompiled_metadata` is the metadata section solc appended to the
+/// recompile, which is cut off `recompiled`. It is not compared yet.
 fn compare_recompile(
     recompiled: &[u8],
+    _recompiled_metadata: &[u8],
     deployed: &[u8],
     immutables: &[(usize, usize)],
 ) -> RecompileComparison {
@@ -1742,6 +1750,66 @@ mod tests {
             .then_some(total)
         }
 
+        /// What the recompile path cuts off solc's output of `code` as its
+        /// metadata: the declared section, with the INVALID byte before it
+        /// when there is one, or nothing when `code` declares no section.
+        /// Found with [`declared_section_len`], independently of the code
+        /// under test.
+        fn metadata_tail(code: &[u8]) -> &[u8] {
+            let Some(section) = declared_section_len(code) else {
+                return &[];
+            };
+            let start = code.len() - section;
+            if start > 0 && code[start - 1] == 0xfe {
+                &code[start - 1..]
+            } else {
+                &code[start..]
+            }
+        }
+
+        /// A CBOR map laid out as [`metadata_section`]'s, with an `ipfs`
+        /// value of `hash_len` bytes, each `hash`. `hash_len` must take the
+        /// one-byte length form (24 to 255), as 34 does.
+        fn solc_map(hash: u8, hash_len: usize) -> Vec<u8> {
+            assert!((24..=255).contains(&hash_len));
+            let mut map = vec![0xa2, 0x64, b'i', b'p', b'f', b's', 0x58, hash_len as u8];
+            map.extend_from_slice(&vec![hash; hash_len]);
+            map.extend_from_slice(&[0x64, b's', b'o', b'l', b'c', 0x43, 0x00, 0x08, 0x1c]);
+            map
+        }
+
+        /// `map` followed by its length as two big-endian bytes.
+        fn section_of(map: &[u8]) -> Vec<u8> {
+            let mut section = map.to_vec();
+            section.extend_from_slice(&(map.len() as u16).to_be_bytes());
+            section
+        }
+
+        /// The INVALID separator, then `section`.
+        fn separated(section: &[u8]) -> Vec<u8> {
+            let mut tail = vec![0xfe];
+            tail.extend_from_slice(section);
+            tail
+        }
+
+        /// `code` followed by `tail` (a metadata section, with or without
+        /// its separator).
+        fn followed_by(code: &[u8], tail: &[u8]) -> Vec<u8> {
+            let mut out = code.to_vec();
+            out.extend_from_slice(tail);
+            out
+        }
+
+        /// The same layout as [`metadata_section`], with a different hash:
+        /// the section of the same source compiled into different metadata.
+        fn other_metadata_section() -> Vec<u8> {
+            let other = section_of(&solc_map(0x34, 34));
+            assert_eq!(section_of(&solc_map(0x12, 34)), metadata_section());
+            assert_eq!(other.len(), metadata_section().len());
+            assert_ne!(other, metadata_section());
+            other
+        }
+
         #[test]
         fn a_recompile_that_stops_short_of_the_metadata_section_is_not_accepted() {
             let deployed = with_metadata(&CODE);
@@ -1763,7 +1831,8 @@ mod tests {
                     rest != section && rest != section + 1,
                     "cut {cut} leaves exactly the metadata section"
                 );
-                let comparison = compare_recompile(recompiled, &deployed, &[]);
+                let comparison =
+                    compare_recompile(recompiled, metadata_tail(&deployed), &deployed, &[]);
                 assert_eq!(comparison.prefix_match, cut);
                 assert!(
                     !comparison.describes_deployed,
@@ -1782,7 +1851,7 @@ mod tests {
                 let recompiled = &deployed[..cut];
                 assert!(deployed.starts_with(recompiled));
                 assert!(recompiled.len() < deployed.len());
-                let comparison = compare_recompile(recompiled, &deployed, &[]);
+                let comparison = compare_recompile(recompiled, &[], &deployed, &[]);
                 assert_eq!(comparison.prefix_match, cut);
                 assert!(
                     !comparison.describes_deployed,
@@ -1804,7 +1873,7 @@ mod tests {
             );
             for deployed in [with_metadata(&CODE), CODE.to_vec(), only_section] {
                 assert!(!deployed.is_empty());
-                let comparison = compare_recompile(&[], &deployed, &[]);
+                let comparison = compare_recompile(&[], metadata_tail(&deployed), &deployed, &[]);
                 assert_eq!(comparison.prefix_match, 0);
                 assert!(
                     !comparison.describes_deployed,
@@ -1823,7 +1892,7 @@ mod tests {
                 // recompile's extra byte tells them apart.
                 assert!(recompiled.starts_with(&deployed));
                 assert_eq!(recompiled.len(), deployed.len() + 1);
-                let comparison = compare_recompile(&recompiled, &deployed, &[]);
+                let comparison = compare_recompile(&recompiled, &[], &deployed, &[]);
                 assert_eq!(comparison.prefix_match, deployed.len());
                 assert!(
                     !comparison.describes_deployed,
@@ -1841,7 +1910,7 @@ mod tests {
             let section = declared_section_len(&deployed).expect("the fixture declares a section");
             assert_eq!(deployed.len(), CODE.len() + 1 + section);
             assert_eq!(deployed[CODE.len()], 0xfe);
-            let comparison = compare_recompile(&CODE, &deployed, &[]);
+            let comparison = compare_recompile(&CODE, metadata_tail(&deployed), &deployed, &[]);
             assert_eq!(comparison.prefix_match, CODE.len());
             assert!(comparison.describes_deployed);
 
@@ -1849,7 +1918,7 @@ mod tests {
             let mut older = CODE.to_vec();
             older.extend_from_slice(&metadata_section());
             assert_eq!(declared_section_len(&older), Some(older.len() - CODE.len()));
-            let comparison = compare_recompile(&CODE, &older, &[]);
+            let comparison = compare_recompile(&CODE, metadata_tail(&older), &older, &[]);
             assert_eq!(comparison.prefix_match, CODE.len());
             assert!(comparison.describes_deployed);
         }
@@ -1857,7 +1926,7 @@ mod tests {
         #[test]
         fn an_identical_recompile_is_accepted() {
             for deployed in [CODE.to_vec(), with_metadata(&CODE)] {
-                let comparison = compare_recompile(&deployed, &deployed, &[]);
+                let comparison = compare_recompile(&deployed, &[], &deployed, &[]);
                 assert_eq!(comparison.prefix_match, deployed.len());
                 assert!(comparison.describes_deployed);
             }
@@ -1875,15 +1944,337 @@ mod tests {
             let deployed = with_metadata(&deployed_code);
             let immutables = [(1usize, 32usize)];
 
-            let masked = compare_recompile(&recompiled, &deployed, &immutables);
+            let masked = compare_recompile(
+                &recompiled,
+                metadata_tail(&deployed),
+                &deployed,
+                &immutables,
+            );
             assert_eq!(masked.prefix_match, recompiled.len());
             assert!(masked.describes_deployed);
 
             // Without the mask the same recompile differs at the first
             // immutable byte, so the acceptance above is the mask's doing.
-            let unmasked = compare_recompile(&recompiled, &deployed, &[]);
+            let unmasked = compare_recompile(&recompiled, metadata_tail(&deployed), &deployed, &[]);
             assert_eq!(unmasked.prefix_match, 1);
             assert!(!unmasked.describes_deployed);
+        }
+
+        #[test]
+        fn a_recompile_cut_right_after_the_separator_is_not_accepted() {
+            let deployed = with_metadata(&CODE);
+            let recompiled = &deployed[..CODE.len() + 1];
+            assert_eq!(recompiled.last(), Some(&0xfe));
+            let rest = &deployed[CODE.len() + 1..];
+            assert_eq!(rest, metadata_section().as_slice());
+            // Without a metadata section of its own, and with the deployed
+            // section as its own: then recompile and metadata together are
+            // the deployed code byte for byte, and only where the recompile
+            // was cut tells it apart from a correct one.
+            for metadata in [&[][..], rest] {
+                assert!(metadata.is_empty() || followed_by(recompiled, metadata) == deployed);
+                let comparison = compare_recompile(recompiled, metadata, &deployed, &[]);
+                assert_eq!(comparison.prefix_match, recompiled.len());
+                assert!(
+                    !comparison.describes_deployed,
+                    "a recompile ending in the separator, with {} metadata bytes, was accepted",
+                    metadata.len()
+                );
+            }
+        }
+
+        #[test]
+        fn a_declared_metadata_length_of_zero_is_not_accepted() {
+            let deployed = followed_by(&CODE, &[0xfe, 0x00, 0x00]);
+            assert_eq!(declared_section_len(&deployed), None);
+            assert!(deployed.starts_with(&CODE));
+            for metadata in [&[][..], &[0xfe, 0x00, 0x00][..]] {
+                assert!(metadata.is_empty() || followed_by(&CODE, metadata) == deployed);
+                let comparison = compare_recompile(&CODE, metadata, &deployed, &[]);
+                assert_eq!(comparison.prefix_match, CODE.len());
+                assert!(
+                    !comparison.describes_deployed,
+                    "a zero-length metadata section was set aside (recompile metadata {metadata:?})"
+                );
+            }
+        }
+
+        #[test]
+        fn a_padded_metadata_section_is_not_accepted() {
+            // The deployed section declares 55 bytes: a well-formed 51-byte
+            // map, then four bytes that belong to no CBOR item.
+            let mut padded_map = solc_map(0x12, 34);
+            assert_eq!(padded_map.len(), 51);
+            padded_map.extend_from_slice(&[0x00; 4]);
+            let deployed_tail = separated(&section_of(&padded_map));
+            let deployed = followed_by(&CODE, &deployed_tail);
+            assert_eq!(
+                declared_section_len(&deployed),
+                Some(padded_map.len() + 2),
+                "the padding is inside the declared section"
+            );
+            // The recompile's own section is a well-formed map of the same
+            // 55 bytes, so the two sections agree in length and layout.
+            let own_tail = separated(&section_of(&solc_map(0x34, 38)));
+            assert_eq!(own_tail.len(), deployed_tail.len());
+            assert_eq!(
+                own_tail[own_tail.len() - 2..],
+                deployed_tail[deployed_tail.len() - 2..]
+            );
+
+            let comparison = compare_recompile(&CODE, &own_tail, &deployed, &[]);
+            assert_eq!(comparison.prefix_match, CODE.len());
+            assert!(
+                !comparison.describes_deployed,
+                "a metadata section with bytes after its CBOR map was set aside"
+            );
+        }
+
+        #[test]
+        fn a_metadata_section_that_is_not_cbor_is_not_accepted() {
+            let own_tail = separated(&metadata_section());
+            let well_formed = solc_map(0x12, 34);
+            // A map header, then bytes that are no CBOR item at all.
+            let mut garbage = vec![0xa2];
+            garbage.extend_from_slice(&[0xff; 50]);
+            // A map header announcing three entries where there are two.
+            let mut short = well_formed.clone();
+            short[0] = 0xa3;
+            for map in [garbage, short] {
+                assert_eq!(map.len(), well_formed.len());
+                let deployed_tail = separated(&section_of(&map));
+                assert_eq!(deployed_tail.len(), own_tail.len());
+                let deployed = followed_by(&CODE, &deployed_tail);
+                assert_eq!(declared_section_len(&deployed), Some(map.len() + 2));
+
+                let comparison = compare_recompile(&CODE, &own_tail, &deployed, &[]);
+                assert_eq!(comparison.prefix_match, CODE.len());
+                assert!(
+                    !comparison.describes_deployed,
+                    "a metadata section that does not decode was set aside: {map:02x?}"
+                );
+            }
+        }
+
+        #[test]
+        fn a_metadata_section_of_another_length_than_the_recompiles_is_not_accepted() {
+            let short_tail = separated(&metadata_section());
+            let long_tail = separated(&section_of(&solc_map(0x34, 40)));
+            assert_ne!(short_tail.len(), long_tail.len());
+            // (deployed tail, the recompile's own): a longer deployed section,
+            // a shorter one, and a recompile that carries none at all.
+            for (deployed_tail, own_tail) in [
+                (&long_tail, &short_tail[..]),
+                (&short_tail, &long_tail[..]),
+                (&short_tail, &[][..]),
+            ] {
+                let deployed = followed_by(&CODE, deployed_tail);
+                assert_eq!(metadata_tail(&deployed), deployed_tail.as_slice());
+                let comparison = compare_recompile(&CODE, own_tail, &deployed, &[]);
+                assert_eq!(comparison.prefix_match, CODE.len());
+                assert!(
+                    !comparison.describes_deployed,
+                    "a {}-byte deployed metadata section was set aside against the \
+                     recompile's own {}-byte one",
+                    deployed_tail.len(),
+                    own_tail.len()
+                );
+            }
+        }
+
+        #[test]
+        fn a_recompile_equal_including_its_metadata_section_is_accepted() {
+            // solc 0.8, with the separator, and older releases without it.
+            for own_tail in [separated(&metadata_section()), metadata_section()] {
+                let deployed = followed_by(&CODE, &own_tail);
+                assert_eq!(metadata_tail(&deployed), own_tail.as_slice());
+                let comparison = compare_recompile(&CODE, &own_tail, &deployed, &[]);
+                assert_eq!(comparison.prefix_match, CODE.len());
+                assert!(comparison.describes_deployed);
+            }
+        }
+
+        #[test]
+        fn a_recompile_differing_only_in_an_equal_length_metadata_section_is_accepted() {
+            let deployed = with_metadata(&CODE);
+            let own_tail = separated(&other_metadata_section());
+            assert_eq!(own_tail.len(), metadata_tail(&deployed).len());
+            assert_ne!(own_tail.as_slice(), metadata_tail(&deployed));
+            let comparison = compare_recompile(&CODE, &own_tail, &deployed, &[]);
+            assert_eq!(comparison.prefix_match, CODE.len());
+            assert!(comparison.describes_deployed);
+        }
+
+        /// `PUSH32 <32 zero bytes>`, `PUSH1 0`, `MSTORE`, `STOP`: a recompile
+        /// holding one immutable, at bytes 1 to 32.
+        fn one_immutable() -> Vec<u8> {
+            let mut code = vec![0x7f];
+            code.extend_from_slice(&[0u8; 32]);
+            code.extend_from_slice(&[0x60, 0x00, 0x52, 0x00]);
+            code
+        }
+
+        /// `recompiled` with `value` written over `start..start + len`: the
+        /// code as deployed, with that range set at deployment.
+        fn set_at_deployment(recompiled: &[u8], start: usize, len: usize, value: u8) -> Vec<u8> {
+            let mut deployed = recompiled.to_vec();
+            deployed[start..start + len].fill(value);
+            deployed
+        }
+
+        /// Runs `compare_recompile` for a recompile whose deployed code
+        /// differs from it only inside `immutables`, first without masking
+        /// (to show the ranges are what an acceptance would rest on), then
+        /// with `immutables`, and asserts that the ranges are refused.
+        fn assert_ranges_refused(
+            recompiled: &[u8],
+            deployed: &[u8],
+            immutables: &[(usize, usize)],
+            what: &str,
+        ) {
+            let metadata = metadata_tail(deployed);
+            let unmasked = compare_recompile(recompiled, metadata, deployed, &[]);
+            assert!(
+                !unmasked.describes_deployed,
+                "{what}: the fixture differs from its recompile outside the ranges' reach"
+            );
+            let comparison = compare_recompile(recompiled, metadata, deployed, immutables);
+            assert!(
+                !comparison.describes_deployed,
+                "{what}: immutable ranges {immutables:?} were masked and the recompile accepted"
+            );
+        }
+
+        #[test]
+        fn an_immutable_range_not_32_bytes_long_is_not_accepted() {
+            // 31 bytes: the deployed code sets only those 31.
+            let recompiled = one_immutable();
+            let deployed = with_metadata(&set_at_deployment(&recompiled, 1, 31, 0xab));
+            assert_ranges_refused(&recompiled, &deployed, &[(1, 31)], "a 31-byte range");
+
+            // 33 bytes: the range also covers the opcode after the operand,
+            // which differs between the recompile (STOP) and the deployed
+            // code (JUMPDEST).
+            let mut recompiled = vec![0x7f];
+            recompiled.extend_from_slice(&[0u8; 32]);
+            recompiled.push(0x00);
+            let mut code = set_at_deployment(&recompiled, 1, 32, 0xab);
+            code[33] = 0x5b;
+            let deployed = with_metadata(&code);
+            assert_ranges_refused(&recompiled, &deployed, &[(1, 33)], "a 33-byte range");
+        }
+
+        #[test]
+        fn an_immutable_range_past_the_end_of_the_code_is_not_accepted() {
+            // PUSH1 0, then a PUSH32 whose operand the code cuts off after 16
+            // bytes; the range is the full 32.
+            let mut recompiled = vec![0x60, 0x00, 0x7f];
+            recompiled.extend_from_slice(&[0u8; 16]);
+            let code = set_at_deployment(&recompiled, 3, 16, 0xab);
+            assert!(3 + 32 > code.len());
+            // Past the end of the deployed code, and, with a metadata
+            // section, into that section.
+            assert_ranges_refused(
+                &recompiled,
+                &code,
+                &[(3, 32)],
+                "a range past the code's end",
+            );
+            let deployed = with_metadata(&code);
+            assert!(3 + 32 <= deployed.len());
+            assert_ranges_refused(
+                &recompiled,
+                &deployed,
+                &[(3, 32)],
+                "a range into the metadata section",
+            );
+        }
+
+        #[test]
+        fn overlapping_immutable_ranges_are_not_accepted() {
+            // Two ranges overlap only when they are the same range: the
+            // operand of one PUSH32 is all zeros in the recompile, so no
+            // other PUSH32 opcode can start inside it.
+            let recompiled = one_immutable();
+            let deployed = with_metadata(&set_at_deployment(&recompiled, 1, 32, 0xab));
+            assert_ranges_refused(
+                &recompiled,
+                &deployed,
+                &[(1, 32), (1, 32)],
+                "a repeated range",
+            );
+        }
+
+        #[test]
+        fn an_immutable_range_not_after_a_push32_is_not_accepted() {
+            // After a JUMPDEST.
+            let mut after_jumpdest = vec![0x5b];
+            after_jumpdest.extend_from_slice(&[0u8; 32]);
+            after_jumpdest.push(0x00);
+            // After a 0x7f that is PUSH2's data, not an opcode.
+            let mut in_push_data = vec![0x61, 0x00, 0x7f];
+            in_push_data.extend_from_slice(&[0u8; 32]);
+            in_push_data.push(0x00);
+            assert_eq!(in_push_data[2], 0x7f);
+            // At the very start, with nothing before it.
+            let mut at_start = vec![0u8; 32];
+            at_start.push(0x00);
+            for (recompiled, start, what) in [
+                (after_jumpdest, 1, "a range after a JUMPDEST"),
+                (in_push_data, 3, "a range after PUSH2 data"),
+                (at_start, 0, "a range at byte 0"),
+            ] {
+                let deployed = with_metadata(&set_at_deployment(&recompiled, start, 32, 0xab));
+                assert_ranges_refused(&recompiled, &deployed, &[(start, 32)], what);
+            }
+        }
+
+        #[test]
+        fn valid_immutable_ranges_are_accepted() {
+            // Two PUSH32 operands, then PUSH1 0, MSTORE, STOP.
+            let mut recompiled = vec![0x7f];
+            recompiled.extend_from_slice(&[0u8; 32]);
+            recompiled.push(0x7f);
+            recompiled.extend_from_slice(&[0u8; 32]);
+            recompiled.extend_from_slice(&[0x60, 0x00, 0x52, 0x00]);
+            let code = set_at_deployment(&recompiled, 1, 32, 0xab);
+            let deployed = with_metadata(&set_at_deployment(&code, 34, 32, 0xcd));
+            let metadata = metadata_tail(&deployed);
+            assert!(!compare_recompile(&recompiled, metadata, &deployed, &[]).describes_deployed);
+            // In either order.
+            for immutables in [[(1, 32), (34, 32)], [(34, 32), (1, 32)]] {
+                let comparison = compare_recompile(&recompiled, metadata, &deployed, &immutables);
+                assert_eq!(comparison.prefix_match, recompiled.len());
+                assert!(
+                    comparison.describes_deployed,
+                    "valid ranges {immutables:?} were refused"
+                );
+            }
+        }
+
+        #[test]
+        fn a_kept_mismatch_is_not_counted_as_mapped() {
+            let mapped = SourceOutcome::Mapped {
+                contract_name: "Recompiled".to_string(),
+                source_files: 1,
+                prefix_match: CODE.len(),
+                deployed_len: CODE.len(),
+                ast: false,
+                storage_layout: false,
+            };
+            let mismatch = |kept| SourceOutcome::BytecodeMismatch {
+                prefix_match: 3,
+                recompiled_len: CODE.len() - 3,
+                deployed_len: CODE.len(),
+                kept,
+            };
+            let (dropped, kept) = (mismatch(false), mismatch(true));
+            assert!(counts_as_mapped(&mapped));
+            assert!(!counts_as_mapped(&dropped));
+            assert!(
+                !counts_as_mapped(&kept),
+                "a recompile kept despite a mismatch was counted as mapped"
+            );
         }
 
         /// Place `runtime_bytecode` in the compile cache as the recompile of
