@@ -261,6 +261,31 @@ from types import MappingProxyType
 #   narHash recomputed with `nix flake prefetch`; the module digest with
 #   `git show <rev>:libs/repro_cli_support/src/repro_cli_support.nim |
 #   sha256sum`.
+# - b2b722ef02fbdb65daa045a0eaea39d749b0ffea, v0.2.38: reviewed 2026-12-19 by
+#   the ct-review agent (an automated agent review, not a human one), which
+#   read `git diff 59bfc5b7 b2b722ef` of the module (164 commits in the
+#   range, 10 touch the module). The hook contracts, the body generator
+#   and the five dispatchers are unchanged; the `.repro-managed` bodies
+#   differ from 59bfc5b7's only in the store path. At hook time:
+#   - 01478b3fd: `hooks ensure` and the self-heal move a hook off an
+#     installing build that reports an earlier release than this one
+#     (`replaced-older-installing-build`); builds of the same release
+#     are still kept. A commit-time lock rewrite refuses to write fewer
+#     `deps` records than it replaces.
+#   - 7436ff585: a hooks path inside the common git directory is exempt
+#     from the work-tree link check. It matches the path as spelled, not
+#     as resolved, so a committed work-tree link is still refused
+#     (re-measured with this build).
+#   - 303e82a86: the gate compares an exact flake pin with its checkout
+#     only when the shell substitutes that pin.
+#   It also carries 4535780dba (the netDenied confinement no longer
+#   refuses a racing nscd socket lookup), moves runquota 29032bc8 ->
+#   8d9564b7 and nim-exec-protocols to ad6901b8. The lock-update,
+#   revision and clone attacks, a managed body slot that is a link and
+#   the dispatcher re-entry loop are still refused or bounded, and a
+#   plain ensure keeps hooks 59bfc5b7 wrote. narHash recomputed with
+#   `nix flake prefetch`; the module digest with `git show
+#   <rev>:libs/repro_cli_support/src/repro_cli_support.nim | sha256sum`.
 PINS_INPUT = 'metacraft-github-actions'
 REVIEWED = MappingProxyType({
     '37a109c4e1cf650e6eb79b11d9fadf6e49e64614': MappingProxyType({
@@ -314,6 +339,10 @@ REVIEWED = MappingProxyType({
     '59bfc5b74efd5fcc373a90f371a210c67c36664f': MappingProxyType({
         'narHash': 'sha256-VVHxXeDbDyegX6RrTHt5Q3CQXky99eiJVsS1/UV5lq0=',
         'source_sha': '225d9856d4c43971b8db66cbc2f960abb680d250398b842fb5eed756f0b49de6',
+    }),
+    'b2b722ef02fbdb65daa045a0eaea39d749b0ffea': MappingProxyType({
+        'narHash': 'sha256-Nmm6i+IbrQHvZ8LTpvYK3TKDXPLiGQEDJ59wB3cWOf8=',
+        'source_sha': '603a97546a88f81370f531194e5ccafe36cb879373b1992ed0c8ea206738c313',
     }),
 })
 HOOKS = ('pre-commit', 'pre-push', 'post-commit', 'post-checkout', 'post-merge')
