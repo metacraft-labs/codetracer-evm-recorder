@@ -237,6 +237,30 @@ from types import MappingProxyType
 #   bounded by this build. narHash recomputed with `nix flake prefetch`;
 #   the module digest with `git show
 #   <rev>:libs/repro_cli_support/src/repro_cli_support.nim | sha256sum`.
+# - 59bfc5b74efd5fcc373a90f371a210c67c36664f, v0.2.38: reviewed 2026-12-19 by
+#   the ct-review agent (an automated agent review, not a human one), which
+#   read `git diff 7925def1 59bfc5b7` of the module (+256/-52 with
+#   cli_description.nim and content_id.nim; 4 commits touch the module).
+#   The hook contracts, the body generator and the five dispatchers are
+#   unchanged; the `.repro-managed` bodies differ from 7925def1's only in
+#   the store path. Nothing in the range acts at hook time; the gate's
+#   build steps see:
+#   - e1ceb59fc: a store realisation is verified with Git LFS's filters
+#     off, and a changed path is accepted only when its committed blob is
+#     an LFS pointer whose size and SHA-256 the file matches (no links).
+#   - 50d2018c6: build steps that declare no network run confined
+#     (netDenied) on Linux, reaching only the blessed harness and RunQuota
+#     sockets; a declared escape hatch is keyed and reported.
+#   - 7fa982273 (daemon watch exit) and 14f1aa8d4 (a missing path
+#     selector is refused before the lock is read).
+#   It also moves the Nim fork 7f04ee8e -> 10fef47b and adds the
+#   nim-exec-protocols source (4a85aa645). The lock-update, revision and
+#   clone attacks, a committed hooks-directory link, a managed body slot
+#   that is a link and the dispatcher re-entry loop are still refused or
+#   bounded by this build, and a plain ensure keeps hooks 7925def1 wrote.
+#   narHash recomputed with `nix flake prefetch`; the module digest with
+#   `git show <rev>:libs/repro_cli_support/src/repro_cli_support.nim |
+#   sha256sum`.
 PINS_INPUT = 'metacraft-github-actions'
 REVIEWED = MappingProxyType({
     '37a109c4e1cf650e6eb79b11d9fadf6e49e64614': MappingProxyType({
@@ -286,6 +310,10 @@ REVIEWED = MappingProxyType({
     '7925def1228c7e617739424128fcfb6afc125a5f': MappingProxyType({
         'narHash': 'sha256-uGsSOqw4iBTRsbn/tTquYm4kLOGY61LQGWZZ+gMpEAo=',
         'source_sha': '5699c51cbd32f9ee2ed69ab60c5fb3ee5ef079914dffd7b45beb55fcc7dca6c6',
+    }),
+    '59bfc5b74efd5fcc373a90f371a210c67c36664f': MappingProxyType({
+        'narHash': 'sha256-VVHxXeDbDyegX6RrTHt5Q3CQXky99eiJVsS1/UV5lq0=',
+        'source_sha': '225d9856d4c43971b8db66cbc2f960abb680d250398b842fb5eed756f0b49de6',
     }),
 })
 HOOKS = ('pre-commit', 'pre-push', 'post-commit', 'post-checkout', 'post-merge')
