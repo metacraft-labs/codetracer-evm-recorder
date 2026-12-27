@@ -29,6 +29,18 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # The Linux ARM leg runs on GitHub's hosted ubuntu-24.04-arm when this job
+  # says so, and on a self-hosted runner if not. The leg is a job of its own,
+  # reprobuild-linux-arm64, which names no secret.
+  choose-linux-arm64:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: read
+    uses: metacraft-labs/devops-modules/.github/workflows/reusable-choose-runner.yml@146ea35853f859bcf78cc5da7fa53705a825da30
+    with:
+      preferred: ubuntu-24.04-arm
+      fallback: '["self-hosted","linux","arm64"]'
+
   reprobuild:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: ${{ matrix.os }}-${{ matrix.arch }} — repro build/test ${{ matrix.os == 'windows' && matrix.arch == 'arm64' && '(x64 emulation)' || '' }}
@@ -39,9 +51,6 @@ jobs:
           - os: linux
             arch: x64
             runner: [self-hosted, linux, x64]
-          - os: linux
-            arch: arm64
-            runner: [self-hosted, linux, arm64]
           - os: macos
             arch: arm64
             runner: [self-hosted, macos, arm64]
@@ -280,6 +289,159 @@ jobs:
       # fails earlier than x64, and x64 fails for an unrelated project-level reason
       # (`cannot open file: results`, codetracer_ct_print.nim(24, 8)). These
       # artifacts are the only way to find out why any of it actually fails.
+      - name: Upload logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: reprobuild-logs-${{ matrix.os }}-${{ matrix.arch }}
+          path: |
+            ${{ matrix.os != 'windows' && format('{0}/codetracer-evm-recorder/', env.EVM_CI_NAMESPACE) || '' }}.repro/build/*/build-failure-report.json
+            ${{ matrix.os != 'windows' && format('{0}/codetracer-evm-recorder/', env.EVM_CI_NAMESPACE) || '' }}.repro/build/*/build-engine-cache/actions/
+          include-hidden-files: true
+          retention-days: 7
+          if-no-files-found: warn
+
+  # The Linux ARM leg, on the runner choose-linux-arm64 picks. It names no
+  # secret: its token is the job's own, which can only read, and every
+  # repository it fetches is public. It has no access to the private binary
+  # cache. Its steps are otherwise reprobuild's.
+  reprobuild-linux-arm64:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    needs: choose-linux-arm64
+    permissions:
+      contents: read
+    name: ${{ matrix.os }}-${{ matrix.arch }} — repro build/test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: linux
+            arch: arm64
+    runs-on: ${{ fromJSON(needs.choose-linux-arm64.outputs.runs_on) }}
+    env:
+      EVM_CI_NAMESPACE: evm-ci-${{ github.run_id }}-${{ github.run_attempt }}-typed-${{ matrix.os }}-${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: ${{ matrix.os != 'windows' && 'evm-ci-bootstrap' || '.' }}
+
+      - name: Setup declared Nix before Unix shell activation
+        if: matrix.os != 'windows'
+        uses: metacraft-labs/metacraft-github-actions/setup-nix@c5ca015a90187db28decba4ae656fe23b64e7fa6
+        with:
+          gh-token: ${{ github.token }}
+
+      - name: Create declared Git exact-event Unix checkout
+        if: matrix.os != 'windows'
+        working-directory: evm-ci-bootstrap
+        shell: bash
+        run: |
+          nix run .#prepare-ci-checkout -- "$PWD" "$GITHUB_WORKSPACE/$EVM_CI_NAMESPACE/codetracer-evm-recorder" "${{ github.sha }}" "$GITHUB_WORKSPACE/$EVM_CI_NAMESPACE" "$EVM_CI_NAMESPACE"
+
+      - name: Create locked decoder peer with its declared Git templates
+        if: matrix.os != 'windows'
+        working-directory: evm-ci-bootstrap
+        shell: bash
+        run: |
+          nix run .#prepare-ci-trace-nim-peer -- "$GITHUB_WORKSPACE/$EVM_CI_NAMESPACE/codetracer-evm-recorder"
+
+      - name: Bind declared Git for locked dependency provisioning
+        if: matrix.os != 'windows'
+        working-directory: evm-ci-bootstrap
+        shell: bash
+        run: |
+          git_root="$(nix build --no-link --print-out-paths .#ci-provision-git)"
+          test -x "$git_root/bin/git"
+          "$git_root/bin/git" --version
+          printf '%s\n' "$git_root/bin" >> "$GITHUB_PATH"
+
+      - name: Setup dev env (reprobuild flavor)
+        id: dev-env
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        env:
+          EVM_CI_GITHUB_TOKEN: ${{ matrix.os != 'windows' && github.token || '' }}
+        with:
+          env-flavor: reprobuild
+          sibling-strategy: ${{ matrix.os != 'windows' && 'repro-lock' || 'auto' }}
+          consumer-directory: ${{ matrix.os != 'windows' && format('{0}/codetracer-evm-recorder', env.EVM_CI_NAMESPACE) || '.' }}
+          workspace-directory: ${{ matrix.os != 'windows' && env.EVM_CI_NAMESPACE || '.' }}
+          gh-token: ${{ github.token }}
+
+      - name: Assert the pinned engine and helper identity
+        if: matrix.os != 'windows'
+        shell: bash
+        env:
+          REPRO_COMMIT: ${{ steps.dev-env.outputs.repro-commit }}
+          REPRO_ORIGIN: ${{ steps.dev-env.outputs.repro-origin }}
+          REPRO_INSTALL_SOURCE: ${{ steps.dev-env.outputs.repro-install-source }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::reprobuild identity: $*" >&2; exit 1; }
+          echo "repro ${REPRO_COMMIT} (origin ${REPRO_ORIGIN}, ${REPRO_INSTALL_SOURCE})"
+          [[ "${REPRO_COMMIT}" =~ ^[0-9a-f]{40}$ ]] || fail "setup-dev-env reported no full commit (${REPRO_COMMIT})"
+          test "${REPRO_ORIGIN}" = pin || fail "the engine is an ${REPRO_ORIGIN}, not the pin"
+          repro_path="$(command -v repro)" || fail "no repro on PATH"
+          helper="${REPROBUILD_NIX_DAEMON_BIN:?setup-reprobuild exported no REPROBUILD_NIX_DAEMON_BIN}"
+          case "${REPRO_INSTALL_SOURCE}" in
+            source)
+              source_root="${GITHUB_WORKSPACE}/${EVM_CI_NAMESPACE}/.reprobuild-src"
+              echo "route: source build of ${REPRO_COMMIT} in ${source_root}"
+              test "$(git -C "$source_root" rev-parse HEAD)" = "${REPRO_COMMIT}" \
+                || fail "${source_root} is not at ${REPRO_COMMIT}"
+              test -z "$(git -C "$source_root" status --porcelain)" \
+                || fail "${source_root} has local changes"
+              test "$repro_path" = "${source_root}/build/bin/repro" \
+                || fail "repro resolves to ${repro_path}, not the source build ${source_root}/build/bin/repro"
+              test "$helper" = "${source_root}/build/bin/reprobuild-nix-daemon" \
+                || fail "REPROBUILD_NIX_DAEMON_BIN is ${helper}, not the source build's helper"
+              ;;
+            cache)
+              test "$RUNNER_OS" = Linux || fail "the cache route exists only on Linux (this is ${RUNNER_OS})"
+              pkg="$(nix --extra-experimental-features 'nix-command flakes' eval --raw --no-update-lock-file \
+                "github:metacraft-labs/reprobuild/${REPRO_COMMIT}#reprobuild.outPath")" \
+                || fail "could not evaluate the package of ${REPRO_COMMIT}"
+              echo "route: Nix package ${pkg} of ${REPRO_COMMIT}"
+              nix --extra-experimental-features nix-command path-info -- "$pkg" >/dev/null \
+                || fail "${pkg} is not a valid store path here"
+              { test "$repro_path" = "${pkg}/bin/repro" \
+                || test "$(realpath -- "$repro_path")" = "$(realpath -- "${pkg}/bin/repro")"; } \
+                || fail "repro resolves to ${repro_path}, not ${pkg}/bin/repro"
+              { test "$helper" = "${pkg}/libexec/reprobuild-nix-daemon" \
+                || test "$(realpath -- "$helper")" = "$(realpath -- "${pkg}/libexec/reprobuild-nix-daemon")"; } \
+                || fail "REPROBUILD_NIX_DAEMON_BIN is ${helper}, not ${pkg}/libexec/reprobuild-nix-daemon"
+              ;;
+            pin-release|release)
+              echo "route: ${REPRO_INSTALL_SOURCE} archive of ${REPRO_COMMIT} at ${repro_path}"
+              ;;
+            *)
+              fail "unexpected install route '${REPRO_INSTALL_SOURCE}' for the pin"
+              ;;
+          esac
+          test -x "$helper" || fail "${helper} is not executable"
+          "$helper" --help
+          repro --version
+
+      - name: repro build
+        working-directory: ${{ matrix.os != 'windows' && format('{0}/codetracer-evm-recorder', env.EVM_CI_NAMESPACE) || '.' }}
+        run: ${{ matrix.os == 'macos' && 'nix develop --command' || '' }} dev-exec repro build ${{ matrix.os == 'linux' && '--tool-provisioning=nix' || '--tool-provisioning=path' }}
+
+      - name: repro test
+        working-directory: ${{ matrix.os != 'windows' && format('{0}/codetracer-evm-recorder', env.EVM_CI_NAMESPACE) || '.' }}
+        run: ${{ matrix.os == 'macos' && 'nix develop --command' || '' }} dev-exec repro test ${{ matrix.os == 'linux' && '--tool-provisioning=nix' || '--tool-provisioning=path' }}
+
+      - name: Authorize declared Nim decoder environment
+        if: matrix.os != 'windows'
+        working-directory: ${{ format('{0}/codetracer-evm-recorder', env.EVM_CI_NAMESPACE) }}
+        run: ${{ matrix.os == 'macos' && 'nix develop --command' || '' }} dev-exec bash -c "exec \"\${EVM_CI_PYTHON:?declared CI Python missing}\" -B -I tools/allow-declared-nim-env.py"
+
+      - name: just build (cross-check)
+        working-directory: ${{ matrix.os != 'windows' && format('{0}/codetracer-evm-recorder', env.EVM_CI_NAMESPACE) || '.' }}
+        run: ${{ matrix.os == 'macos' && 'nix develop --command' || '' }} dev-exec just build
+
+      - name: just test (cross-check)
+        working-directory: ${{ matrix.os != 'windows' && format('{0}/codetracer-evm-recorder', env.EVM_CI_NAMESPACE) || '.' }}
+        run: ${{ matrix.os == 'macos' && 'nix develop --command' || '' }} dev-exec just test
+
       - name: Upload logs on failure
         if: failure()
         uses: actions/upload-artifact@v4
