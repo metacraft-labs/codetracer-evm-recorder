@@ -1,11 +1,11 @@
 name: recorder-ci
 
 # Reusable CI for the CodeTracer recorder fleet. The recorders share one
-# lint-and-test shape — checkout, mint a CI token, setup-dev-env (nix), an
-# optional recorder-specific prep, then `just lint` / `just test`, then upload
-# logs to GitHub (short retention) AND mirror them to the in-house S3 artifact
-# store. Centralising it here means the S3 mirror (and every future CI change)
-# lives in ONE file instead of ~30 near-identical copies.
+# lint-and-test shape — checkout, setup-dev-env (nix) with the job's own
+# read-only token, an optional recorder-specific prep, then `just lint` /
+# `just test`, then upload logs to GitHub (short retention) AND mirror them to
+# the in-house S3 artifact store. Centralising it here means the S3 mirror (and
+# every future CI change) lives in ONE file instead of ~30 near-identical copies.
 #
 # A recorder adopts it by reducing its own `.github/workflows/ci.yml` to a
 # caller (see the codetracer-*-recorder repos) and moving any recorder-specific
@@ -44,10 +44,6 @@ on:
         type: string
         default: "nix"
     secrets:
-      CI_TOKEN_PROVIDER_APP_ID:
-        required: true
-      CI_TOKEN_PROVIDER_PRIVATE_KEY:
-        required: true
       ATTIC_PULL_TOKEN:
         required: false
       ATTIC_TOKEN:
@@ -64,6 +60,8 @@ jobs:
       fail-fast: false
       matrix:
         runner: ${{ fromJSON(inputs.runners) }}
+    permissions:
+      contents: read
     runs-on: ${{ matrix.runner }}
     env:
       EVM_CI_NAMESPACE: evm-ci-${{ github.run_id }}-${{ github.run_attempt }}-native-${{ join(matrix.runner, '-') }}
@@ -72,20 +70,14 @@ jobs:
         with:
           path: evm-ci-bootstrap
 
-      - name: Generate CI token
-        id: app-token
-        uses: actions/create-github-app-token@v1
-        with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
-
       - name: Setup declared Nix before shell activation
         uses: metacraft-labs/metacraft-github-actions/setup-nix@c5ca015a90187db28decba4ae656fe23b64e7fa6
         with:
           substituters: ${{ vars.SUBSTITUTERS }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
-          gh-token: ${{ steps.app-token.outputs.token }}
+          # The job's own token, which can only read: every repository the job
+          # reads is public.
+          gh-token: ${{ github.token }}
 
       - name: Create declared Git exact-event checkout
         working-directory: evm-ci-bootstrap
@@ -111,7 +103,7 @@ jobs:
       - name: Setup dev env
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         env:
-          EVM_CI_GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
+          EVM_CI_GITHUB_TOKEN: ${{ github.token }}
         with:
           env-flavor: ${{ inputs.env-flavor }}
           sibling-strategy: repro-lock
@@ -121,12 +113,7 @@ jobs:
           # metacraft-github-actions input), with the siblings it locks.
           consumer-directory: ${{ env.EVM_CI_NAMESPACE }}/codetracer-evm-recorder
           workspace-directory: ${{ env.EVM_CI_NAMESPACE }}
-          gh-token: ${{ steps.app-token.outputs.token }}
-          # Keeps the Nix GitHub credential valid past the token's one-hour
-          # lifetime: a job-scoped broker re-mints it while setup and the
-          # build run (setup-dev-env app-id / app-private-key).
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          app-private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          gh-token: ${{ github.token }}
           substituters: ${{ vars.SUBSTITUTERS }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           attic-token: ${{ github.event_name != 'pull_request' && (secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN) || secrets.ATTIC_PULL_TOKEN }}
@@ -166,5 +153,5 @@ jobs:
           endpoint: ${{ vars.MCL_S3_ARTIFACTS_ENDPOINT }}
           bucket: ${{ vars.MCL_S3_ARTIFACTS_BUCKET }}
           region: ${{ vars.MCL_S3_ARTIFACTS_REGION }}
-          access-key-id: ${{ secrets.MCL_S3_ARTIFACTS_ACCESS_KEY_ID }}
-          secret-access-key: ${{ secrets.MCL_S3_ARTIFACTS_SECRET_ACCESS_KEY }}
+          access-key-id: ${{ github.event_name != 'pull_request' && secrets.MCL_S3_ARTIFACTS_ACCESS_KEY_ID || '' }}
+          secret-access-key: ${{ github.event_name != 'pull_request' && secrets.MCL_S3_ARTIFACTS_SECRET_ACCESS_KEY || '' }}

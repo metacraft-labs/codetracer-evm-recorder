@@ -45,19 +45,13 @@ concurrency:
 jobs:
   wdio-integration:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: read
     runs-on: [self-hosted, nixos]
 
     env:
       EVM_CI_NAMESPACE: evm-ci-${{ github.run_id }}-${{ github.run_attempt }}-wdio-linux-x64
     steps:
-      - name: Generate CI token
-        id: app-token
-        uses: actions/create-github-app-token@v1
-        with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
-
       - name: Checkout
         uses: actions/checkout@v4
         with:
@@ -68,7 +62,9 @@ jobs:
         with:
           substituters: ${{ vars.SUBSTITUTERS }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
-          gh-token: ${{ steps.app-token.outputs.token }}
+          # The job's own token, which can only read: every repository this
+          # action reads is public.
+          gh-token: ${{ github.token }}
 
       - name: Create declared Git exact-event checkout
         working-directory: evm-ci-bootstrap
@@ -97,12 +93,9 @@ jobs:
           env-flavor: nix
           consumer-directory: ${{ env.EVM_CI_NAMESPACE }}/codetracer-evm-recorder
           workspace-directory: ${{ env.EVM_CI_NAMESPACE }}
-          gh-token: ${{ steps.app-token.outputs.token }}
-          # Keeps the Nix GitHub credential valid past the token's one-hour
-          # lifetime: a job-scoped broker re-mints it while setup and the
-          # build run (setup-dev-env app-id / app-private-key).
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          app-private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          # Its own token again. The one step that reads private repositories,
+          # "Build codetracer", gets its own short-lived token.
+          gh-token: ${{ github.token }}
           substituters: ${{ vars.SUBSTITUTERS }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           attic-token: ${{ github.event_name != 'pull_request' && (secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN) || secrets.ATTIC_PULL_TOKEN }}
@@ -128,47 +121,55 @@ jobs:
           cp -a "$SRC" "$DEST"
 
       - name: Build codetracer
-        run: |
-          cd "$GITHUB_WORKSPACE/$EVM_CI_NAMESPACE/codetracer"
-          # Override BOTH trace-format AND trace-format-nim against the
-          # workflow-cloned siblings so the Rust wrapper and the Nim FFI
-          # advance together.  Without the -nim override, codetracer's
-          # flake.lock pins a stale trace-format-nim (864cb81, Jun 12)
-          # that predates the meta.dat capability flag bits 6+7
-          # introduced in f290ff0.  The evm recorder calls
-          # ``enable_column_breakpoints_support`` /
-          # ``enable_column_motions_support`` which set those bits, but
-          # the stale db-backend reader's strict ``KnownFlags`` mask
-          # then rejects the trace at meta-parse time with
-          # ``meta.dat: unknown flag bits set: 0x00C0``.  The dispatcher
-          # falls through to the rr replay-worker path with an empty
-          # recreator_exe and ``Command::new("").spawn()`` errors with
-          # ``No such file or directory (os error 2)`` -- the symptom
-          # the WDIO smoke ``ct/event-load`` request surfaces.  Mirror
-          # Solana's fix (a43e8f6).
-          OVERRIDE="--override-input codetracer-trace-format path:./libs/codetracer-trace-format \
-                    --override-input codetracer-trace-format-nim path:$GITHUB_WORKSPACE/$EVM_CI_NAMESPACE/codetracer-trace-format-nim"
-          # Force-skip every non-default substituter so nix fetches
-          # the noir source from origin and computes the correct hash
-          # itself. cache.nixos.org alone is sufficient for the
-          # standard nixpkgs paths in this build.
-          SUBST_OVERRIDE="--option accept-flake-config false --option substituters https://cache.nixos.org"
-          # The runner's per-user fetcher cache
-          # (~/.cache/nix/fetcher-cache-v2.sqlite) holds a stale
-          # narinfo for the noir git+https input that contradicts the
-          # lockfile.  ``--refresh`` forces nix to re-resolve every
-          # flake input from origin even when the local cache has an
-          # entry, so the cached narHash gets replaced by what
-          # upstream currently serves.
-          REFRESH="--refresh"
-          nix build $SUBST_OVERRIDE $REFRESH -L ".?submodules=1#codetracer" $OVERRIDE -o result-ct
-          nix build $SUBST_OVERRIDE -L ".?submodules=1#db-backend" $OVERRIDE -o result-db
-          # Merge both outputs into a single bin directory so the extension
-          # can find both ct and db-backend via a single runnablePath.
-          mkdir -p combined-bin
-          ln -sf "$PWD"/result-ct/bin/* combined-bin/
-          ln -sf "$PWD"/result-db/bin/* combined-bin/
-          echo "$PWD/combined-bin" >> "$GITHUB_PATH"
+        # codetracer's flake.lock, at the revision repro.lock pins, names these
+        # private inputs. The token is minted for them alone, lives only while
+        # this command runs, and is revoked when it ends.
+        uses: metacraft-labs/metacraft-github-actions/refresh-build-auth@021577a76ba4b2beb7fbffd6916f7d11e903c3be
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          repositories: codetracer-native-backend codetracer-native-recorder codetracer-visual-replay
+          run: |
+            cd "$GITHUB_WORKSPACE/$EVM_CI_NAMESPACE/codetracer"
+            # Override BOTH trace-format AND trace-format-nim against the
+            # workflow-cloned siblings so the Rust wrapper and the Nim FFI
+            # advance together.  Without the -nim override, codetracer's
+            # flake.lock pins a stale trace-format-nim (864cb81, Jun 12)
+            # that predates the meta.dat capability flag bits 6+7
+            # introduced in f290ff0.  The evm recorder calls
+            # ``enable_column_breakpoints_support`` /
+            # ``enable_column_motions_support`` which set those bits, but
+            # the stale db-backend reader's strict ``KnownFlags`` mask
+            # then rejects the trace at meta-parse time with
+            # ``meta.dat: unknown flag bits set: 0x00C0``.  The dispatcher
+            # falls through to the rr replay-worker path with an empty
+            # recreator_exe and ``Command::new("").spawn()`` errors with
+            # ``No such file or directory (os error 2)`` -- the symptom
+            # the WDIO smoke ``ct/event-load`` request surfaces.  Mirror
+            # Solana's fix (a43e8f6).
+            OVERRIDE="--override-input codetracer-trace-format path:./libs/codetracer-trace-format \
+                      --override-input codetracer-trace-format-nim path:$GITHUB_WORKSPACE/$EVM_CI_NAMESPACE/codetracer-trace-format-nim"
+            # Force-skip every non-default substituter so nix fetches
+            # the noir source from origin and computes the correct hash
+            # itself. cache.nixos.org alone is sufficient for the
+            # standard nixpkgs paths in this build.
+            SUBST_OVERRIDE="--option accept-flake-config false --option substituters https://cache.nixos.org"
+            # The runner's per-user fetcher cache
+            # (~/.cache/nix/fetcher-cache-v2.sqlite) holds a stale
+            # narinfo for the noir git+https input that contradicts the
+            # lockfile.  ``--refresh`` forces nix to re-resolve every
+            # flake input from origin even when the local cache has an
+            # entry, so the cached narHash gets replaced by what
+            # upstream currently serves.
+            REFRESH="--refresh"
+            nix build $SUBST_OVERRIDE $REFRESH -L ".?submodules=1#codetracer" $OVERRIDE -o result-ct
+            nix build $SUBST_OVERRIDE -L ".?submodules=1#db-backend" $OVERRIDE -o result-db
+            # Merge both outputs into a single bin directory so the extension
+            # can find both ct and db-backend via a single runnablePath.
+            mkdir -p combined-bin
+            ln -sf "$PWD"/result-ct/bin/* combined-bin/
+            ln -sf "$PWD"/result-db/bin/* combined-bin/
+            echo "$PWD/combined-bin" >> "$GITHUB_PATH"
 
       - name: Install extension dependencies
         run: |
@@ -200,7 +201,7 @@ jobs:
           cd "$GITHUB_WORKSPACE/$EVM_CI_NAMESPACE/codetracer-vscode-extension"
           # Strip direnv from PATH so recorder_exec uses 'nix develop' directly.
           # The direnv-nix-flake-overrides plugin overrides NIX_CONFIG, which
-          # drops the access-tokens needed for private flake inputs.
+          # drops the job's access-tokens.
           export PATH=$(echo "$PATH" | tr ':' '\n' | grep -v direnv | tr '\n' ':' | sed 's/:$//')
           FORCE=1 nix develop "$GITHUB_WORKSPACE/$EVM_CI_NAMESPACE/codetracer-evm-recorder" -c bash scripts/prepare-solidity-fixture.sh
 

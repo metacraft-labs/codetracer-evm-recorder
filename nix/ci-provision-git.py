@@ -17,9 +17,10 @@ for the one command. Adding the wrapper's header as well gave Git the same
 header is still the only credential.
 
 The token comes from the job credential broker when one owns the job's GitHub
-credential, and from ``EVM_CI_GITHUB_TOKEN`` otherwise. The workflow sets
-``EVM_CI_GITHUB_TOKEN`` from the GitHub App installation token minted at job
-start, and such a token expires an hour later. A setup that builds reprobuild
+credential, and from ``EVM_CI_GITHUB_TOKEN`` otherwise. The workflows set
+``EVM_CI_GITHUB_TOKEN`` to the job's own read-only token, which lasts as long
+as the job. A caller may set a GitHub App installation token instead, and such
+a token expires an hour after it is minted. A setup that builds reprobuild
 from source runs past that hour, so the job-start token rebuilt here replaced
 the fresh header setup-dev-env had handed its sibling clone, and the clone of a
 public repository failed with Git exit 128 (codetracer-evm-recorder PR #17,

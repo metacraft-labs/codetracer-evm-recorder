@@ -60,6 +60,8 @@ jobs:
           - os: windows
             arch: arm64
             runner: [self-hosted, windows, arm64]
+    permissions:
+      contents: read
     runs-on: ${{ matrix.runner }}
     env:
       WINDOWS_DIY_ARCH_OVERRIDE: ${{ matrix.os == 'windows' && matrix.arch == 'arm64' && 'x64' || '' }}
@@ -69,30 +71,15 @@ jobs:
         with:
           path: ${{ matrix.os != 'windows' && 'evm-ci-bootstrap' || '.' }}
 
-      # Mint a GitHub App installation token via the CI Token Provider
-      # app so the reprobuild flake/sibling steps can clone private
-      # metacraft-labs repos (codetracer-native-recorder, runquota,
-      # repo-workspaces, etc.).  GitHub free plan restricts org-level
-      # secrets with visibility ALL from being readable in private repos,
-      # so we mint per-run tokens from the app secrets stored at repo
-      # level (CI_TOKEN_PROVIDER_APP_ID + CI_TOKEN_PROVIDER_PRIVATE_KEY).
-      # Minted before the sibling clones so the workspace-lock manifest
-      # checkout (private metacraft-manifests) can authenticate.
-      - name: Mint installation token for cross-repo sibling clones
-        id: ci_token
-        uses: actions/create-github-app-token@v2
-        with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
-
       - name: Setup declared Nix before Unix shell activation
         if: matrix.os != 'windows'
         uses: metacraft-labs/metacraft-github-actions/setup-nix@c5ca015a90187db28decba4ae656fe23b64e7fa6
         with:
           substituters: ${{ vars.SUBSTITUTERS }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
-          gh-token: ${{ steps.ci_token.outputs.token }}
+          # The job's own token, which can only read: every repository the job
+          # reads is public.
+          gh-token: ${{ github.token }}
 
       - name: Create declared Git exact-event Unix checkout
         if: matrix.os != 'windows'
@@ -122,7 +109,7 @@ jobs:
         id: dev-env
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         env:
-          EVM_CI_GITHUB_TOKEN: ${{ matrix.os != 'windows' && steps.ci_token.outputs.token || '' }}
+          EVM_CI_GITHUB_TOKEN: ${{ matrix.os != 'windows' && github.token || '' }}
         with:
           env-flavor: reprobuild
           sibling-strategy: ${{ matrix.os != 'windows' && 'repro-lock' || 'auto' }}
@@ -133,12 +120,7 @@ jobs:
           # the pin the owning flake.nix also selects for the dev shell and
           # hook factory (through its metacraft-github-actions input), built
           # against the siblings it locks. The step below asserts it.
-          gh-token: ${{ steps.ci_token.outputs.token }}
-          # Keeps the Nix GitHub credential valid past the token's one-hour
-          # lifetime: a job-scoped broker re-mints it while setup and the
-          # build run (setup-dev-env app-id / app-private-key).
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          app-private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          gh-token: ${{ github.token }}
           substituters: ${{ vars.SUBSTITUTERS }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           attic-token: ${{ github.event_name != 'pull_request' && (secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN) || secrets.ATTIC_PULL_TOKEN }}
