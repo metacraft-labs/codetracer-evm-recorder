@@ -24,10 +24,11 @@ on:
         description: >
           JSON array of runner values to run the lint-and-test job across, as a
           matrix. Each element is a `runs-on` value — an RC1 capability label set
-          (a JSON array of labels), or a bare label string. Defaults to the three
-          self-hosted Nix legs as minimal capability label sets.
+          (a JSON array of labels), or a bare label string. Defaults to the
+          Linux x64 and macOS self-hosted legs as minimal capability label
+          sets; ci.yml runs the Linux arm64 leg itself.
         type: string
-        default: '[["self-hosted","linux","x64"], ["self-hosted","linux","arm64"], ["self-hosted","macos","arm64"]]'
+        default: '[["self-hosted","linux","x64"], ["self-hosted","macos","arm64"]]'
       prepare-recipe:
         description: >
           Optional `just` recipe run after setup-dev-env, before lint/test, for

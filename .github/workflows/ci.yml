@@ -6,6 +6,8 @@ name: CI
 # and before lint/test, then uploads logs to GitHub (short retention) and
 # mirrors them to the in-house S3 artifact store. Runs on the CIP-3 eph-3-class
 # runner matrix (the reusable workflow's default).
+# The Linux arm64 leg is the exception: it is the job lint-and-test-linux-arm64
+# below, and keeps its logs as workflow artifacts only.
 # See:
 #   https://github.com/metacraft-labs/metacraft-dev-guidelines/blob/latest/policies/ci-workflow-standards.md
 
@@ -24,9 +26,100 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # The Linux arm64 jobs run on GitHub's own ARM runners. The called workflow
+  # makes the choice, with a self-hosted runner as the fallback. They are jobs
+  # of their own, which name no secret.
+  choose-linux-arm64:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: read
+    uses: metacraft-labs/devops-modules/.github/workflows/reusable-choose-runner.yml@146ea35853f859bcf78cc5da7fa53705a825da30
+    with:
+      preferred: ubuntu-24.04-arm
+      fallback: '["self-hosted","linux","arm64"]'
+
   ci:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     uses: ./.github/workflows/ci-native-declared-checkout.yml
     with:
       prepare-recipe: prepare-ci
     secrets: inherit
+
+  # The called workflow's `lint-and-test` on Linux arm64. It names no secret: its token is the job's own,
+  # which can only read.
+  lint-and-test-linux-arm64:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    needs: choose-linux-arm64
+    permissions:
+      contents: read
+    name: Lint and test (linux-arm64)
+    env:
+      EVM_CI_NAMESPACE: evm-ci-${{ github.run_id }}-${{ github.run_attempt }}-native-linux-arm64
+    runs-on: ${{ fromJSON(needs.choose-linux-arm64.outputs.runs_on) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: evm-ci-bootstrap
+
+      - name: Setup declared Nix before shell activation
+        uses: metacraft-labs/metacraft-github-actions/setup-nix@c5ca015a90187db28decba4ae656fe23b64e7fa6
+        with:
+          substituters: ${{ vars.SUBSTITUTERS }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          gh-token: ${{ github.token }}
+
+      - name: Create declared Git exact-event checkout
+        working-directory: evm-ci-bootstrap
+        shell: bash
+        run: |
+          nix run .#prepare-ci-checkout -- "$PWD" "$GITHUB_WORKSPACE/$EVM_CI_NAMESPACE/codetracer-evm-recorder" "${{ github.sha }}" "$GITHUB_WORKSPACE/$EVM_CI_NAMESPACE" "$EVM_CI_NAMESPACE"
+
+      - name: Create locked decoder peer with its declared Git templates
+        working-directory: evm-ci-bootstrap
+        shell: bash
+        run: |
+          nix run .#prepare-ci-trace-nim-peer -- "$GITHUB_WORKSPACE/$EVM_CI_NAMESPACE/codetracer-evm-recorder"
+
+      - name: Bind declared Git for locked dependency provisioning
+        working-directory: evm-ci-bootstrap
+        shell: bash
+        run: |
+          git_root="$(nix build --no-link --print-out-paths .#ci-provision-git)"
+          test -x "$git_root/bin/git"
+          "$git_root/bin/git" --version
+          printf '%s\n' "$git_root/bin" >> "$GITHUB_PATH"
+
+      - name: Setup dev env
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        env:
+          EVM_CI_GITHUB_TOKEN: ${{ github.token }}
+        with:
+          env-flavor: nix
+          sibling-strategy: repro-lock
+          consumer-directory: ${{ env.EVM_CI_NAMESPACE }}/codetracer-evm-recorder
+          workspace-directory: ${{ env.EVM_CI_NAMESPACE }}
+          gh-token: ${{ github.token }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+
+      - name: Prepare (recorder-specific)
+        working-directory: ${{ env.EVM_CI_NAMESPACE }}/codetracer-evm-recorder
+        env:
+          WORKSPACE_ROOT: ${{ github.workspace }}/${{ env.EVM_CI_NAMESPACE }}
+        run: dev-exec just prepare-ci
+
+      - name: Lint
+        working-directory: ${{ env.EVM_CI_NAMESPACE }}/codetracer-evm-recorder
+        run: dev-exec just lint
+
+      - name: Test
+        working-directory: ${{ env.EVM_CI_NAMESPACE }}/codetracer-evm-recorder
+        run: dev-exec just test
+
+      - name: Upload test logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-logs-linux-arm64
+          path: ${{ env.EVM_CI_NAMESPACE }}/codetracer-evm-recorder/target/
+          retention-days: 1
