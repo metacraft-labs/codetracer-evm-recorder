@@ -47,6 +47,8 @@ on:
         required: true
       CI_TOKEN_PROVIDER_PRIVATE_KEY:
         required: true
+      ATTIC_PULL_TOKEN:
+        required: false
       ATTIC_TOKEN:
         required: false
       MCL_S3_ARTIFACTS_ACCESS_KEY_ID:
@@ -126,7 +128,7 @@ jobs:
           app-private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           substituters: ${{ vars.SUBSTITUTERS }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
-          attic-token: ${{ secrets.ATTIC_TOKEN }}
+          attic-token: ${{ github.event_name != 'pull_request' && (secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN) || secrets.ATTIC_PULL_TOKEN }}
           attic-cache: ${{ vars.ATTIC_CACHE }}
           attic-endpoint: ${{ vars.ATTIC_ENDPOINT }}
 
