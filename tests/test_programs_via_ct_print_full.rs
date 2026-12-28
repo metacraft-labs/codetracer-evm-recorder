@@ -321,6 +321,22 @@ fn observed_step_lines(doc: &serde_json::Value) -> Vec<i64> {
     out
 }
 
+/// Decode every step as `(path, line)`, preserving emission order.
+fn observed_step_path_lines(doc: &serde_json::Value) -> Vec<(String, i64)> {
+    let mut out = Vec::new();
+    for ev in doc["events"].as_array().expect("events array") {
+        if ev["kind"] != "step" {
+            continue;
+        }
+        let path = ev["path"].as_str().unwrap_or("").to_string();
+        let line = ev["line"]
+            .as_i64()
+            .expect("line must be present on step events");
+        out.push((path, line));
+    }
+    out
+}
+
 /// Decode the call-entry sequence as a vector of function names.
 /// Function names that are absent (`function` is `null`) appear as the
 /// empty string so the test can still assert ordering.
@@ -2038,6 +2054,12 @@ fn test_delegate_call_via_ct_print_full() {
     // tree's root that `start` registers first
     // (trace-events.md, "Recorder Integration — Starting a Recording").
     assert_eq!(counts["functions"].as_u64(), Some(4), "functions count");
+    assert_eq!(
+        observed_step_lines(&doc).len() as u64,
+        18,
+        "steps count (deduped by line)"
+    );
+    assert_eq!(counts["calls"].as_u64(), Some(5), "calls count");
     // Exactly one io_event: `emit Result(stored)` at the end of run().
     assert_eq!(counts["io_events"].as_u64(), Some(1), "io_events count");
 
@@ -2057,6 +2079,17 @@ fn test_delegate_call_via_ct_print_full() {
         "function table must contain `external_call_depth_2` (the cross-contract \
          placeholder emitted for the CREATE+DELEGATECALL pair); got {functions:?}"
     );
+    assert!(
+        functions.contains(&"setStored"),
+        "DELEGATECALL must resolve Impl.setStored from Impl's source map; got {functions:?}"
+    );
+    let lines = observed_step_lines(&doc);
+    for want in [27, 30, 31] {
+        assert!(
+            lines.contains(&want),
+            "Impl constructor / setStored lines must appear; wanted {want}, got {lines:?}"
+        );
+    }
 
     // --- varnames: must include the proxy's `stored` slot ---
     // The DELEGATECALL writes slot 0 in this contract's storage, so
@@ -2069,7 +2102,7 @@ fn test_delegate_call_via_ct_print_full() {
         .iter()
         .filter_map(|v| v.as_str())
         .collect();
-    for want in ["i", "impl", "data", "ok", "stored"] {
+    for want in ["i", "impl", "data", "ok", "v", "stored"] {
         assert!(
             varnames.contains(&want),
             "varnames must contain `{want}`; got {varnames:?}"
@@ -3438,10 +3471,8 @@ fn test_visibility_via_ct_print_full() {
     );
 
     // --- value variants ---
-    // Locals (`a`, `b`, `c`, `d`, `total`) decode to `Int`; storage
-    // carry-forward (none in this fixture, but the recorder still
-    // emits `Raw` placeholders for the storage-state cache) shows up
-    // as `Raw`.
+    // Locals (`a`, `b`, `c`, `d`, `total`) decode to `Int`; the
+    // address-typed `this` call results also surface as `Raw`.
     assert_step_value_kinds_eq(&doc, &["Int", "Raw"]);
 
     // --- call sequence: pin EXTERNAL-vs-INTERNAL placement ---
@@ -4034,23 +4065,19 @@ fn test_interface_via_ct_print_full() {
     // One function more than the program declares: `<toplevel>`, the call
     // tree's root that `start` registers first
     // (trace-events.md, "Recorder Integration — Starting a Recording").
-    assert_eq!(counts["functions"].as_u64(), Some(3), "functions count");
+    assert_eq!(counts["functions"].as_u64(), Some(5), "functions count");
     assert_eq!(
         observed_step_lines(&doc).len() as u64,
-        24,
+        29,
         "steps count (deduped by line)"
     );
-    // Calls, in entry order:    `<toplevel>`, `run`,
-    // `external_call_depth_2`, `run`,    `external_call_depth_2`, `run`,
-    // `external_call_depth_2`, `run`. In this contract's own code only real
-    // calls are frames: the entry point has its own frame beneath
-    // `<toplevel>`, and jumps into compiler-generated helpers are not
-    // calls.  The frames at depth 2 and below are KNOWN WRONG: the recorder
-    // reads another contract's bytecode through this contract's source map,
-    // so jumps there are misattributed (`run`, `fn_at_*`).  `<toplevel>` is
-    // the call tree's root that `start` opens at depth 0 (trace-events.md,
-    // "Recorder Integration — Starting a Recording").
-    assert_eq!(counts["calls"].as_u64(), Some(8), "calls count");
+    // Calls, in entry order: `<toplevel>`, `run`,
+    // `external_call_depth_2` (CREATE Token),
+    // `external_call_depth_2` + `Token.transfer`,
+    // `external_call_depth_2` + `Token.balanceOf`.
+    // Inner frames use Token's source map, so the constructor and the
+    // two Token functions appear on Token's lines.
+    assert_eq!(counts["calls"].as_u64(), Some(7), "calls count");
     // EXACTLY two io_events: the `Transfer(from, to, 7)` event from
     // the inner `token.transfer(...)` call AND the consumer's own
     // `Done(7)` event.
@@ -4072,10 +4099,25 @@ fn test_interface_via_ct_print_full() {
     // (trace-events.md, "Recorder Integration — Starting a Recording").
     assert_eq!(
         functions,
-        vec!["<toplevel>", "run", "external_call_depth_2"],
-        "function table — entry-point first, then dispatcher orphans \
-         interleaved with the EXTERNAL-call placeholder"
+        vec![
+            "<toplevel>",
+            "run",
+            "external_call_depth_2",
+            "Token.transfer",
+            "Token.balanceOf"
+        ],
+        "function table — entry-point, EXTERNAL-call placeholder, then \
+         Token.transfer and Token.balanceOf resolved from Token's AST"
     );
+
+    let lines = observed_step_lines(&doc);
+    for want in [56, 64, 65, 66, 69, 70, 73, 74, 75, 76, 77] {
+        assert!(
+            lines.contains(&want),
+            "Token constructor / transfer / balanceOf lines must appear; \
+             wanted {want}, got {lines:?}"
+        );
+    }
 
     // --- exactly three external_call_depth_2 entries ---
     // The structural invariant: `new Token()`, `t.transfer(...)`,
@@ -4732,29 +4774,20 @@ fn test_function_pointer_via_ct_print_full() {
     // One function more than the program declares: `<toplevel>`, the call
     // tree's root that `start` registers first
     // (trace-events.md, "Recorder Integration — Starting a Recording").
-    assert_eq!(counts["functions"].as_u64(), Some(5), "functions count");
+    assert_eq!(counts["functions"].as_u64(), Some(4), "functions count");
     assert_eq!(
         observed_step_lines(&doc).len() as u64,
-        40,
+        16,
         "steps count (deduped by line)"
     );
-    // Calls, in entry order:    `<toplevel>`, `run`,
-    // `external_call_depth_2`, `external_call_depth_2`,    `fn_at_0:31`,
-    // `run`, `fn_at_0:31`, `run`, `run`, `run`, `run`,    `fn_at_0:32`,
-    // `run`, `run`. In this contract's own code only real calls are frames:
-    // the entry point has its own frame beneath `<toplevel>`, and jumps
-    // into compiler-generated helpers are not calls.  The frames at depth 2
-    // and below are KNOWN WRONG: the recorder reads another contract's
-    // bytecode through this contract's source map, so jumps there are
-    // misattributed (`run`, `fn_at_*`).  `<toplevel>` is the call tree's
-    // root that `start` opens at depth 0 (trace-events.md, "Recorder
-    // Integration — Starting a Recording").
-    assert_eq!(counts["calls"].as_u64(), Some(14), "calls count");
+    // Calls, in entry order: `<toplevel>`, `run`,
+    // `external_call_depth_2` (`new Target()`),
+    // `external_call_depth_2` + `square` (`f(7)`).
+    assert_eq!(counts["calls"].as_u64(), Some(5), "calls count");
     assert_eq!(
         counts["varnames"].as_u64(),
-        Some(3),
-        "varnames — `target` (storage), `f` (storage function pointer), \
-         `v` (local result)"
+        Some(4),
+        "varnames — `target`, `f`, `v`, and Target.square's parameter `x`"
     );
     assert_eq!(counts["io_events"].as_u64(), Some(1), "io_events count");
 
@@ -4770,17 +4803,9 @@ fn test_function_pointer_via_ct_print_full() {
     // (trace-events.md, "Recorder Integration — Starting a Recording").
     assert_eq!(
         functions,
-        vec![
-            "<toplevel>",
-            "run",
-            "external_call_depth_2",
-            "fn_at_0:31",
-            "fn_at_0:32"
-        ],
-        "function table — entry-point + dispatcher orphans + the \
-         EXTERNAL CALL placeholder (registered once, reused for both \
-         the `new Target()` constructor call and the `f(7)` pointer \
-         invocation)"
+        vec!["<toplevel>", "run", "external_call_depth_2", "square"],
+        "function table — entry-point + EXTERNAL CALL placeholder + \
+         Target.square resolved from Target's source map"
     );
 
     // --- varnames ---
@@ -4792,9 +4817,10 @@ fn test_function_pointer_via_ct_print_full() {
         .collect();
     assert_eq!(
         varnames,
-        vec!["target", "f", "v"],
+        vec!["target", "f", "v", "x"],
         "varnames — `target` (storage Target reference), `f` (storage \
-         function pointer slot), `v` (local result of f(7))"
+         function pointer slot), `v` (local result of f(7)), `x` \
+         (Target.square parameter)"
     );
 
     // --- exactly TWO external_call_depth_2 entries ---
@@ -4862,28 +4888,21 @@ fn test_create2_via_ct_print_full() {
     // One function more than the program declares: `<toplevel>`, the call
     // tree's root that `start` registers first
     // (trace-events.md, "Recorder Integration — Starting a Recording").
-    assert_eq!(counts["functions"].as_u64(), Some(4), "functions count");
+    assert_eq!(counts["functions"].as_u64(), Some(3), "functions count");
     assert_eq!(
         observed_step_lines(&doc).len() as u64,
-        38,
+        22,
         "steps count (deduped by line)"
     );
-    // Calls, in entry order:    `<toplevel>`, `run`,
-    // `external_call_depth_2`, `fn_at_0:41`, `fn_at_0:41`,    `run`,
-    // `external_call_depth_2`, `fn_at_0:41`, `fn_at_0:41`, `run`. In this
-    // contract's own code only real calls are frames: the entry point has
-    // its own frame beneath `<toplevel>`, and jumps into compiler-generated
-    // helpers are not calls.  The frames at depth 2 and below are KNOWN
-    // WRONG: the recorder reads another contract's bytecode through this
-    // contract's source map, so jumps there are misattributed (`run`,
-    // `fn_at_*`).  `<toplevel>` is the call tree's root that `start` opens
-    // at depth 0 (trace-events.md, "Recorder Integration — Starting a
-    // Recording").
-    assert_eq!(counts["calls"].as_u64(), Some(10), "calls count");
+    // Calls, in entry order: `<toplevel>`, `run`,
+    // `external_call_depth_2` (CREATE), `external_call_depth_2` (CREATE2).
+    // Constructor frames use Child's creation source map, so Child's
+    // lines appear instead of Create2's.
+    assert_eq!(counts["calls"].as_u64(), Some(4), "calls count");
     assert_eq!(
         counts["varnames"].as_u64(),
-        Some(5),
-        "varnames — `child1`, `c1`, `salt`, `child2`, `c2`"
+        Some(6),
+        "varnames — `child1`, `stored`, `salt`, `child2`, `c1`, `c2`"
     );
     assert_eq!(counts["io_events"].as_u64(), Some(1), "io_events count");
 
@@ -4899,10 +4918,9 @@ fn test_create2_via_ct_print_full() {
     // (trace-events.md, "Recorder Integration — Starting a Recording").
     assert_eq!(
         functions,
-        vec!["<toplevel>", "run", "external_call_depth_2", "fn_at_0:41"],
-        "function table — entry-point + dispatcher orphans + the \
-         EXTERNAL CALL placeholder (registered once, reused for both \
-         CREATE and CREATE2 deployments)"
+        vec!["<toplevel>", "run", "external_call_depth_2"],
+        "function table — entry-point + the EXTERNAL CALL placeholder \
+         (registered once, reused for both CREATE and CREATE2)"
     );
 
     // --- varnames ---
@@ -4914,9 +4932,9 @@ fn test_create2_via_ct_print_full() {
         .collect();
     assert_eq!(
         varnames,
-        vec!["child1", "c1", "salt", "child2", "c2"],
-        "varnames — the two locals + storage carry-forwards in the \
-         declaration order"
+        vec!["child1", "stored", "salt", "child2", "c1", "c2"],
+        "varnames — factory locals plus Child.stored written by each \
+         constructor"
     );
 
     // --- exactly TWO external_call_depth_2 entries ---
@@ -5562,23 +5580,16 @@ fn test_vyper_raw_call_via_ct_print_full() {
     // One function more than the program declares: `<toplevel>`, the call
     // tree's root that `start` registers first
     // (trace-events.md, "Recorder Integration — Starting a Recording").
-    assert_eq!(counts["functions"].as_u64(), Some(3), "functions count");
+    assert_eq!(counts["functions"].as_u64(), Some(4), "functions count");
     assert_eq!(
         observed_step_lines(&doc).len() as u64,
-        43,
+        18,
         "steps count (deduped by line)"
     );
-    // Calls, in entry order:    `<toplevel>`, `run`,
-    // `external_call_depth_2`, `external_call_depth_2`,    `run`, `run`,
-    // `run`, `run`, `run`. In this contract's own code only real calls are
-    // frames: the entry point has its own frame beneath `<toplevel>`, and
-    // jumps into compiler-generated helpers are not calls.  The frames at
-    // depth 2 and below are KNOWN WRONG: the recorder reads another
-    // contract's bytecode through this contract's source map, so jumps
-    // there are misattributed (`run`, `fn_at_*`).  `<toplevel>` is the call
-    // tree's root that `start` opens at depth 0 (trace-events.md, "Recorder
-    // Integration — Starting a Recording").
-    assert_eq!(counts["calls"].as_u64(), Some(9), "calls count");
+    // Calls, in entry order: `<toplevel>`, `run`,
+    // `external_call_depth_2` (CREATE Target),
+    // `external_call_depth_2` + `echo` (low-level CALL).
+    assert_eq!(counts["calls"].as_u64(), Some(5), "calls count");
     assert_eq!(
         counts["varnames"].as_u64(),
         Some(5),
@@ -5598,9 +5609,9 @@ fn test_vyper_raw_call_via_ct_print_full() {
     // (trace-events.md, "Recorder Integration — Starting a Recording").
     assert_eq!(
         functions,
-        vec!["<toplevel>", "run", "external_call_depth_2"],
+        vec!["<toplevel>", "run", "external_call_depth_2", "echo"],
         "function table -- entry-point + the EXTERNAL CALL placeholder \
-         + four dispatcher-orphan placeholders.  Crucially \
+         + Target.echo resolved from Target's source map.  Crucially \
          `external_call_depth_2` is registered ONCE and reused for \
          both the CREATE (`new Target()`) and the CALL \
          (`address(t).call(payload)`) opcodes"
@@ -6387,4 +6398,171 @@ fn test_lending_pattern_via_ct_print_full() {
         "Withdraw(this, 300, 700) must encode amount=0x12c (300) and \
          post-op deposits balance = 1000 - 300 = 700 = 0x2bc"
     );
+}
+
+// ===========================================================================
+// import_subfolder/Main.sol  — two-file compilation, import from a subfolder
+// ===========================================================================
+
+/// Records `Main.sol::run()`, which imports `./lib/Lib.sol` and returns
+/// `add1(41)`.  solc numbers every source of the compilation; the
+/// recorder must keep that numbering, so `run` lands in `Main.sol` and
+/// `add1` lands in `lib/Lib.sol`, with the call of `run` and the
+/// parameter `x` present.
+#[test]
+fn test_import_subfolder_via_ct_print_full() {
+    let Some(doc) = record_and_dump_full(
+        "test_import_subfolder_via_ct_print_full",
+        "import_subfolder",
+        "Main.sol",
+        "run",
+    ) else {
+        return;
+    };
+    assert_metadata_program_is_source_path(&doc, "import_subfolder", "Main.sol");
+
+    let paths: Vec<&str> = doc["paths"]
+        .as_array()
+        .expect("paths array")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        paths.iter().any(|p| p.ends_with("Main.sol")),
+        "paths must include Main.sol; got {paths:?}"
+    );
+    assert!(
+        paths.iter().any(|p| p.ends_with("Lib.sol")),
+        "paths must include lib/Lib.sol; got {paths:?}"
+    );
+
+    let functions: Vec<&str> = doc["functions"]
+        .as_array()
+        .expect("functions array")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        functions.contains(&"run"),
+        "function table must contain `run`; got {functions:?}"
+    );
+    assert!(
+        functions.contains(&"add1"),
+        "function table must contain `add1`; got {functions:?}"
+    );
+
+    let entries = observed_call_entry_funcs(&doc);
+    assert!(
+        entries.iter().any(|n| n == "run"),
+        "the call of `run` must appear; got {entries:?}"
+    );
+    assert!(
+        entries.iter().any(|n| n == "add1"),
+        "the call of `add1` must appear; got {entries:?}"
+    );
+
+    let steps = observed_step_path_lines(&doc);
+    assert!(
+        steps
+            .iter()
+            .any(|(p, line)| p.ends_with("Main.sol") && (*line == 7 || *line == 8)),
+        "steps of `run` must land in Main.sol; got {steps:?}"
+    );
+    assert!(
+        steps
+            .iter()
+            .any(|(p, line)| p.ends_with("Lib.sol") && (*line == 4 || *line == 5)),
+        "steps of `add1` must land in lib/Lib.sol, not on Main.sol lines; got {steps:?}"
+    );
+    assert!(
+        !steps
+            .iter()
+            .any(|(p, line)| p.ends_with("Main.sol") && (*line == 4 || *line == 5)),
+        "Lib.sol lines must not be attributed to Main.sol; got {steps:?}"
+    );
+
+    let varnames: Vec<&str> = doc["varnames"]
+        .as_array()
+        .expect("varnames array")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        varnames.contains(&"x"),
+        "add1's parameter `x` must surface; got {varnames:?}"
+    );
+}
+
+/// The recording directory keeps a copy of every compilation source,
+/// including an import that lives in a subfolder.
+#[test]
+fn test_import_subfolder_copies_every_source() {
+    if ct_print_required("test_import_subfolder_copies_every_source").is_none() {
+        return;
+    }
+    let tmp_dir = tempfile::tempdir().expect("tempdir");
+    let out_dir = tmp_dir.path().join("traces");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    run_recorder_cli_with_from_and_value(
+        &test_program("import_subfolder", "Main.sol"),
+        &out_dir,
+        "run",
+        None,
+        None,
+    );
+    let lib = out_dir.join("lib").join("Lib.sol");
+    assert!(
+        lib.is_file(),
+        "recording must copy the imported source to {}",
+        lib.display()
+    );
+    assert!(out_dir.join("Main.sol").is_file());
+    let copied = std::fs::read_to_string(&lib).expect("read copied Lib.sol");
+    assert!(
+        copied.contains("function add1"),
+        "copied Lib.sol must be the imported source, got {copied}"
+    );
+}
+
+/// Inner frames of `Interface.sol` must resolve with Token's source map:
+/// the constructor, `transfer`, and `balanceOf` lines of `Token`.
+#[test]
+fn test_interface_inner_contract_lines() {
+    let Some(doc) = record_and_dump_full(
+        "test_interface_inner_contract_lines",
+        "interface",
+        "Interface.sol",
+        "run",
+    ) else {
+        return;
+    };
+    let lines = observed_step_lines(&doc);
+    for want in [64, 65, 70, 74, 76] {
+        assert!(
+            lines.contains(&want),
+            "Interface.sol inner Token lines must appear (wanted line {want}); got {lines:?}"
+        );
+    }
+}
+
+/// Inner frames of `DelegateCall.sol` must resolve with Impl's source map:
+/// CREATE runs Impl's constructor/runtime setup and DELEGATECALL runs
+/// `Impl.setStored`.
+#[test]
+fn test_delegate_call_inner_contract_lines() {
+    let Some(doc) = record_and_dump_full(
+        "test_delegate_call_inner_contract_lines",
+        "delegate_call",
+        "DelegateCall.sol",
+        "run",
+    ) else {
+        return;
+    };
+    let lines = observed_step_lines(&doc);
+    for want in [30, 31] {
+        assert!(
+            lines.contains(&want),
+            "DelegateCall.sol inner Impl.setStored lines must appear (wanted line {want}); got {lines:?}"
+        );
+    }
 }
