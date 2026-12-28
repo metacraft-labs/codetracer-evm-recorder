@@ -66,12 +66,14 @@ use alloy::providers::ProviderBuilder;
 use clap::{Parser, Subcommand};
 use eyre::{Context, Result};
 
+use codetracer_evm_recorder::contract_registry::{ContractArtifacts, ContractRegistry};
 use codetracer_evm_recorder::onchain;
-use codetracer_evm_recorder::recorder::EvmRecorder;
+use codetracer_evm_recorder::recorder::{self, EvmRecorder};
 use codetracer_evm_recorder::revert_decode;
 use codetracer_evm_recorder::solidity_ast::SolidityAst;
-use codetracer_evm_recorder::source_map::SourceMap;
+use codetracer_evm_recorder::source_map::{self, SourceMap};
 use codetracer_evm_recorder::storage_layout::StorageLayout;
+use codetracer_evm_recorder::structlog::StructLog;
 use codetracer_evm_recorder::trace_fetcher;
 use codetracer_evm_recorder::yul_compile;
 
@@ -775,7 +777,7 @@ async fn record(args: RecordArgs) -> Result<()> {
     let compile_output = Command::new(&solc_cmd)
         .args([
             "--combined-json",
-            "abi,bin,bin-runtime,srcmap-runtime,storage-layout,ast",
+            "abi,bin,bin-runtime,srcmap,srcmap-runtime,storage-layout,ast",
             "--no-cbor-metadata",
             source_path.to_str().unwrap(),
         ])
@@ -832,43 +834,28 @@ async fn record(args: RecordArgs) -> Result<()> {
         .as_str()
         .ok_or_else(|| eyre::eyre!("missing 'bin' in contract JSON for {}", contract_key))?;
 
-    let runtime_bytecode_hex = contract_json["bin-runtime"].as_str().ok_or_else(|| {
-        eyre::eyre!(
+    if contract_json["bin-runtime"].as_str().is_none() {
+        return Err(eyre::eyre!(
             "missing 'bin-runtime' in contract JSON for {}",
             contract_key
-        )
-    })?;
-
-    let source_map_raw = contract_json["srcmap-runtime"].as_str().ok_or_else(|| {
-        eyre::eyre!(
+        ));
+    }
+    if contract_json["srcmap-runtime"].as_str().is_none() {
+        return Err(eyre::eyre!(
             "missing 'srcmap-runtime' in contract JSON for {}",
             contract_key
-        )
-    })?;
+        ));
+    }
 
-    let storage_layout_json = &contract_json["storage-layout"];
+    // Every source of the compilation, in solc's numbering: the source
+    // map's file_index is that number, so a missing import would attribute
+    // the imported file's steps to whichever file happened to sit at 0.
+    let (source_paths, source_contents) =
+        compilation_sources_in_solc_order(&compiled, &source_path)?;
 
-    // Parse source map
-    let source_map = SourceMap::parse(source_map_raw);
-
-    // Parse storage layout (may be absent for contracts with no storage)
-    let storage_layout: Option<StorageLayout> = if storage_layout_json.is_null()
-        || storage_layout_json.as_object().is_none_or(|o| o.is_empty())
-    {
-        None
-    } else {
-        serde_json::from_value(storage_layout_json.clone())
-            .context("failed to parse storage-layout from solc output")
-            .ok()
-    };
-
-    // Decode bytecode bytes
-    let runtime_bytecode = alloy::hex::decode(runtime_bytecode_hex)
-        .context("invalid runtime bytecode hex from solc")?;
-
-    // Read the source file content for the recorder
-    let source_contents = std::fs::read_to_string(&source_path)
-        .with_context(|| format!("failed to read source file: {}", source_path.display()))?;
+    // Artifacts for every contract solc emitted, so CREATE / CALL /
+    // DELEGATECALL frames can switch maps with the code that is running.
+    let compiled_contracts = compiled_contracts_from_json(contracts)?;
 
     // -----------------------------------------------------------------------
     // 3. Determine which function to call
@@ -1042,24 +1029,18 @@ async fn record(args: RecordArgs) -> Result<()> {
     }
 
     // -----------------------------------------------------------------------
-    // 8. Copy the source file into the trace directory
+    // 8. Copy every compilation source into the trace directory
     //
     // The db-backend resolves source paths from trace_paths.json relative to
-    // the trace workdir. By writing and copying the source file into
+    // the trace workdir. By writing and copying the source files into
     // out_dir we ensure the path remains valid even when the caller moves
-    // the trace around.
+    // the trace around.  Imports keep their path relative to the recorded
+    // file's directory so a subfolder layout survives the copy.
     // -----------------------------------------------------------------------
+    copy_compilation_sources(out_dir, &source_path, &source_paths)?;
     let source_filename = source_path
         .file_name()
         .ok_or_else(|| eyre::eyre!("source path has no filename component"))?;
-    let source_copy_path = out_dir.join(source_filename);
-    std::fs::copy(&source_path, &source_copy_path).with_context(|| {
-        format!(
-            "failed to copy source file into trace dir: {} -> {}",
-            source_path.display(),
-            source_copy_path.display()
-        )
-    })?;
 
     // -----------------------------------------------------------------------
     // 9. Process through the recorder and write trace output
@@ -1080,17 +1061,33 @@ async fn record(args: RecordArgs) -> Result<()> {
         .initialize()
         .context("failed to initialize EvmRecorder")?;
 
-    let source_path_ref: &Path = source_path.as_path();
+    // Register the entry contract's runtime artifacts, then every CREATE
+    // initcode and every CALL / DELEGATECALL / STATICCALL target the
+    // structlogs actually ran.  Unknown addresses stay unregistered: the
+    // multi-contract recorder then emits no step for them rather than
+    // attributing their PCs to a known file.
+    let mut registry = ContractRegistry::new();
+    let entry_artifacts = compiled_contracts
+        .iter()
+        .find(|c| c.key == *contract_key)
+        .ok_or_else(|| {
+            eyre::eyre!("compiled artifacts missing for entry contract {contract_name}")
+        })?
+        .runtime_artifacts(&source_paths, &source_contents, Some(&solidity_ast))?;
+    registry.register(contract_address, entry_artifacts);
+    register_executed_frames(
+        &mut registry,
+        &compiled_contracts,
+        &source_paths,
+        &source_contents,
+        Some(&solidity_ast),
+        struct_logs,
+        &provider,
+    )
+    .await?;
+
     recorder
-        .record_from_structlog(
-            struct_logs,
-            &source_map,
-            &runtime_bytecode,
-            &[source_path_ref],
-            &[source_contents.as_str()],
-            storage_layout.as_ref(),
-            Some(&solidity_ast),
-        )
+        .record_from_structlog_multi_contract(struct_logs, &registry, contract_address)
         .context("recorder failed to process structlogs")?;
 
     // -----------------------------------------------------------------------
@@ -1532,4 +1529,388 @@ fn encode_constructor_args(abi: &[serde_json::Value], contract_name: &str) -> Re
         contract_name,
         inputs.len()
     ))
+}
+
+// ---------------------------------------------------------------------------
+// Multi-source / multi-contract artifacts for `record`
+// ---------------------------------------------------------------------------
+
+/// One contract emitted by `solc --combined-json`.
+struct CompiledContract {
+    /// Combined-json key, `"path/to/File.sol:ContractName"`.
+    key: String,
+    name: String,
+    creation_bytecode: Vec<u8>,
+    runtime_bytecode: Vec<u8>,
+    creation_source_map: SourceMap,
+    runtime_source_map: SourceMap,
+    storage_layout: Option<StorageLayout>,
+}
+
+impl CompiledContract {
+    fn runtime_artifacts(
+        &self,
+        source_paths: &[PathBuf],
+        source_contents: &[String],
+        solidity_ast: Option<&SolidityAst>,
+    ) -> Result<ContractArtifacts> {
+        artifacts_from_code(
+            &self.name,
+            &self.runtime_bytecode,
+            self.runtime_source_map.clone(),
+            source_paths,
+            source_contents,
+            self.storage_layout.clone(),
+            solidity_ast,
+        )
+    }
+
+    fn creation_artifacts(
+        &self,
+        source_paths: &[PathBuf],
+        source_contents: &[String],
+        solidity_ast: Option<&SolidityAst>,
+    ) -> Result<ContractArtifacts> {
+        artifacts_from_code(
+            &self.name,
+            &self.creation_bytecode,
+            self.creation_source_map.clone(),
+            source_paths,
+            source_contents,
+            self.storage_layout.clone(),
+            solidity_ast,
+        )
+    }
+}
+
+fn artifacts_from_code(
+    name: &str,
+    bytecode: &[u8],
+    source_map: SourceMap,
+    source_paths: &[PathBuf],
+    source_contents: &[String],
+    storage_layout: Option<StorageLayout>,
+    solidity_ast: Option<&SolidityAst>,
+) -> Result<ContractArtifacts> {
+    Ok(ContractArtifacts {
+        name: name.to_string(),
+        source_map,
+        runtime_bytecode: bytecode.to_vec(),
+        pc_to_idx: source_map::build_pc_to_instruction_index(bytecode),
+        source_paths: source_paths.to_vec(),
+        source_contents: source_contents.to_vec(),
+        storage_layout,
+        solidity_ast: solidity_ast.cloned(),
+        source_match: None,
+    })
+}
+
+/// Sources of the compilation, ordered by solc's source id.
+///
+/// Combined-json `sources.<path>.id` is the `file_index` the source map
+/// uses.  A compilation with imports therefore has more than one entry,
+/// and the recorded file is not necessarily id 0.
+fn compilation_sources_in_solc_order(
+    compiled: &serde_json::Value,
+    main_source: &Path,
+) -> Result<(Vec<PathBuf>, Vec<String>)> {
+    let Some(sources) = compiled.get("sources").and_then(|v| v.as_object()) else {
+        let contents = std::fs::read_to_string(main_source)
+            .with_context(|| format!("failed to read source file: {}", main_source.display()))?;
+        return Ok((vec![main_source.to_path_buf()], vec![contents]));
+    };
+
+    let mut by_id: Vec<(u64, String)> = sources
+        .iter()
+        .filter_map(|(path, s)| {
+            s.get("id")
+                .and_then(|v| v.as_u64())
+                .map(|id| (id, path.clone()))
+        })
+        .collect();
+    if by_id.is_empty() {
+        let contents = std::fs::read_to_string(main_source)
+            .with_context(|| format!("failed to read source file: {}", main_source.display()))?;
+        return Ok((vec![main_source.to_path_buf()], vec![contents]));
+    }
+    by_id.sort_by_key(|(id, _)| *id);
+
+    let mut source_paths = Vec::with_capacity(by_id.len());
+    let mut source_contents = Vec::with_capacity(by_id.len());
+    for (_, key) in &by_id {
+        let path = resolve_solc_source_path(key, main_source)?;
+        let contents = std::fs::read_to_string(&path)
+            .with_context(|| format!("failed to read source file: {}", path.display()))?;
+        source_paths.push(path);
+        source_contents.push(contents);
+    }
+    Ok((source_paths, source_contents))
+}
+
+fn resolve_solc_source_path(key: &str, main_source: &Path) -> Result<PathBuf> {
+    let candidate = PathBuf::from(key);
+    if candidate.is_absolute() && candidate.exists() {
+        return candidate
+            .canonicalize()
+            .with_context(|| format!("source file not found: {}", candidate.display()));
+    }
+    if let Some(parent) = main_source.parent() {
+        let joined = parent.join(&candidate);
+        if joined.exists() {
+            return joined
+                .canonicalize()
+                .with_context(|| format!("source file not found: {}", joined.display()));
+        }
+        // solc sometimes names the imported file by its path relative to
+        // the recorded file (`lib/Lib.sol`) and sometimes by basename.
+        if let Some(name) = candidate.file_name() {
+            let by_name = parent.join(name);
+            if by_name.exists() {
+                return by_name
+                    .canonicalize()
+                    .with_context(|| format!("source file not found: {}", by_name.display()));
+            }
+        }
+    }
+    if candidate.exists() {
+        return candidate
+            .canonicalize()
+            .with_context(|| format!("source file not found: {}", candidate.display()));
+    }
+    Err(eyre::eyre!(
+        "compilation source {key} could not be resolved from {}",
+        main_source.display()
+    ))
+}
+
+fn compiled_contracts_from_json(
+    contracts: &serde_json::Map<String, serde_json::Value>,
+) -> Result<Vec<CompiledContract>> {
+    let mut out = Vec::new();
+    for (key, contract_json) in contracts {
+        let name = key.split(':').next_back().unwrap_or(key).to_string();
+        let creation_hex = contract_json["bin"].as_str().unwrap_or("");
+        let runtime_hex = contract_json["bin-runtime"].as_str().unwrap_or("");
+        if creation_hex.is_empty() && runtime_hex.is_empty() {
+            continue;
+        }
+        let creation_bytecode = if creation_hex.is_empty() {
+            Vec::new()
+        } else {
+            alloy::hex::decode(creation_hex)
+                .with_context(|| format!("invalid creation bytecode hex for {key}"))?
+        };
+        let runtime_bytecode = if runtime_hex.is_empty() {
+            Vec::new()
+        } else {
+            alloy::hex::decode(runtime_hex)
+                .with_context(|| format!("invalid runtime bytecode hex for {key}"))?
+        };
+        if creation_bytecode.is_empty() && runtime_bytecode.is_empty() {
+            continue;
+        }
+        let creation_source_map =
+            SourceMap::parse(contract_json["srcmap"].as_str().unwrap_or_default());
+        let runtime_source_map =
+            SourceMap::parse(contract_json["srcmap-runtime"].as_str().unwrap_or_default());
+        let storage_layout_json = &contract_json["storage-layout"];
+        let storage_layout: Option<StorageLayout> = if storage_layout_json.is_null()
+            || storage_layout_json.as_object().is_none_or(|o| o.is_empty())
+        {
+            None
+        } else {
+            serde_json::from_value(storage_layout_json.clone()).ok()
+        };
+        out.push(CompiledContract {
+            key: key.clone(),
+            name,
+            creation_bytecode,
+            runtime_bytecode,
+            creation_source_map,
+            runtime_source_map,
+            storage_layout,
+        });
+    }
+    Ok(out)
+}
+
+/// Copy every compilation source into `out_dir`, preserving the path of
+/// each import relative to the recorded file's directory.
+fn copy_compilation_sources(
+    out_dir: &Path,
+    main_source: &Path,
+    source_paths: &[PathBuf],
+) -> Result<()> {
+    let base = main_source.parent().unwrap_or_else(|| Path::new("."));
+    for path in source_paths {
+        let relative = path
+            .strip_prefix(base)
+            .unwrap_or_else(|_| Path::new(path.file_name().unwrap_or_else(|| path.as_os_str())));
+        let dest = out_dir.join(relative);
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!("cannot create source copy directory: {}", parent.display())
+            })?;
+        }
+        std::fs::copy(path, &dest).with_context(|| {
+            format!(
+                "failed to copy source file into trace dir: {} -> {}",
+                path.display(),
+                dest.display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
+fn match_creation_contract<'a>(
+    initcode: &[u8],
+    contracts: &'a [CompiledContract],
+) -> Option<&'a CompiledContract> {
+    contracts
+        .iter()
+        .filter(|c| !c.creation_bytecode.is_empty() && initcode.starts_with(&c.creation_bytecode))
+        .max_by_key(|c| c.creation_bytecode.len())
+}
+
+fn match_runtime_contract<'a>(
+    code: &[u8],
+    contracts: &'a [CompiledContract],
+) -> Option<&'a CompiledContract> {
+    contracts
+        .iter()
+        .find(|c| !c.runtime_bytecode.is_empty() && c.runtime_bytecode == code)
+}
+
+fn stack_address(stack: &[alloy::primitives::U256], from_top: usize) -> Address {
+    stack
+        .get(stack.len().wrapping_sub(from_top))
+        .map(|v| {
+            let bytes = v.to_be_bytes::<32>();
+            Address::from_slice(&bytes[12..])
+        })
+        .unwrap_or(Address::ZERO)
+}
+
+/// Register artifacts for every CREATE / CREATE2 / CALL / DELEGATECALL /
+/// STATICCALL frame the structlogs entered.
+///
+/// CREATE frames are keyed by [`recorder::create_frame_address`] and carry
+/// the creation source map.  The deployed address, once CREATE returns, is
+/// registered with the runtime map.  A call whose address has no matching
+/// compilation artifact is left unregistered.
+async fn register_executed_frames<P: Provider>(
+    registry: &mut ContractRegistry,
+    contracts: &[CompiledContract],
+    source_paths: &[PathBuf],
+    source_contents: &[String],
+    solidity_ast: Option<&SolidityAst>,
+    struct_logs: &[StructLog],
+    provider: &P,
+) -> Result<()> {
+    let mut prev_depth = 1u64;
+    // One entry per open CREATE / CREATE2 frame: the compiled contract
+    // whose initcode is running, so the deployed address can be registered
+    // with the runtime map when the frame returns.
+    let mut pending_created: Vec<Option<&CompiledContract>> = Vec::new();
+
+    for (i, log) in struct_logs.iter().enumerate() {
+        if log.depth > prev_depth {
+            let prev_log = if i > 0 { struct_logs.get(i - 1) } else { None };
+            let prev_op = prev_log.map(|l| l.op.as_ref()).unwrap_or("");
+            match prev_op {
+                "CREATE" | "CREATE2" => {
+                    let compiled = recorder::create_frame_initcode(prev_log)
+                        .as_deref()
+                        .and_then(|initcode| match_creation_contract(initcode, contracts));
+                    if let Some(compiled) = compiled {
+                        let key = recorder::create_frame_address(prev_log);
+                        if registry.get(&key).is_none() {
+                            registry.register(
+                                key,
+                                compiled.creation_artifacts(
+                                    source_paths,
+                                    source_contents,
+                                    solidity_ast,
+                                )?,
+                            );
+                        }
+                    }
+                    pending_created.push(compiled);
+                }
+                "CALL" | "CALLCODE" | "DELEGATECALL" | "STATICCALL" => {
+                    pending_created.push(None);
+                    let addr = prev_log
+                        .and_then(|l| l.stack.as_ref())
+                        .map(|s| stack_address(s, 2))
+                        .unwrap_or(Address::ZERO);
+                    register_runtime_if_known(
+                        registry,
+                        contracts,
+                        source_paths,
+                        source_contents,
+                        solidity_ast,
+                        provider,
+                        addr,
+                    )
+                    .await?;
+                }
+                _ => {
+                    pending_created.push(None);
+                }
+            }
+        } else if log.depth < prev_depth {
+            let depth_diff = prev_depth - log.depth;
+            let mut returned_create = None;
+            for _ in 0..depth_diff {
+                returned_create = pending_created.pop().flatten();
+            }
+            // A single-level return from CREATE / CREATE2 leaves the new
+            // address on the caller's stack.  A larger drop (nested
+            // reverts) does not; a later CALL still matches deployed code.
+            if depth_diff == 1
+                && let Some(compiled) = returned_create
+            {
+                let created = log
+                    .stack
+                    .as_ref()
+                    .map(|s| stack_address(s, 1))
+                    .unwrap_or(Address::ZERO);
+                if created != Address::ZERO && registry.get(&created).is_none() {
+                    registry.register(
+                        created,
+                        compiled.runtime_artifacts(source_paths, source_contents, solidity_ast)?,
+                    );
+                }
+            }
+        }
+        prev_depth = log.depth;
+    }
+
+    Ok(())
+}
+
+async fn register_runtime_if_known<P: Provider>(
+    registry: &mut ContractRegistry,
+    contracts: &[CompiledContract],
+    source_paths: &[PathBuf],
+    source_contents: &[String],
+    solidity_ast: Option<&SolidityAst>,
+    provider: &P,
+    address: Address,
+) -> Result<()> {
+    if address == Address::ZERO || registry.get(&address).is_some() {
+        return Ok(());
+    }
+    let code = provider
+        .get_code_at(address)
+        .await
+        .with_context(|| format!("eth_getCode failed for {address}"))?;
+    if let Some(compiled) = match_runtime_contract(code.as_ref(), contracts) {
+        registry.register(
+            address,
+            compiled.runtime_artifacts(source_paths, source_contents, solidity_ast)?,
+        );
+    }
+    Ok(())
 }

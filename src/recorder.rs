@@ -1423,6 +1423,10 @@ impl EvmRecorder {
         let mut call_tree = CallTree::new(contract_address);
         let mut prev_depth: u64 = 1;
         let mut prev_line: Option<(i32, u32, u32)> = None; // (file_index, line, column)
+        // Same jump-frame / dispatcher-entry tracking as `record_from_structlog`,
+        // so a single-contract recording through this path stays identical.
+        let mut dispatcher_entry_seen = false;
+        let mut jump_frames: Vec<Vec<JumpFrame>> = Vec::new();
         let mut stack_trackers: Vec<StackTracker> = Vec::new();
         // Parallel memory trackers, indexed identically to `stack_trackers`.
         let mut memory_trackers: Vec<MemoryTracker> = Vec::new();
@@ -1576,8 +1580,39 @@ impl EvmRecorder {
                     mapping_slot_names_per_frame.push(std::collections::HashMap::new());
                 }
             } else if log.depth < prev_depth {
+                // Returning from an external call.  Mirror the single-contract
+                // path: a caught inner REVERT surfaces as RevertCaught, and
+                // any user jump frames the exited contract left open close
+                // before the external call itself.
+                if i > 0
+                    && let Some(prev_log) = struct_logs.get(i - 1)
+                    && prev_log.depth == prev_depth
+                    && prev_log.op.as_ref() == "REVERT"
+                {
+                    let payload = decode_revert_opcode_payload(
+                        prev_log.stack.as_deref(),
+                        prev_log.memory.as_ref(),
+                    );
+                    let decoded = revert_decode::decode_revert(&payload);
+                    TraceWriter::register_special_event(
+                        &mut *self.writer,
+                        EventLogKind::Error,
+                        "RevertCaught",
+                        &decoded.message,
+                    );
+                }
+
                 let depth_diff = prev_depth - log.depth;
                 for _ in 0..depth_diff {
+                    for frame in jump_frames.pop().unwrap_or_default().into_iter().rev() {
+                        if frame == JumpFrame::User {
+                            let ret_val = ValueRecord::Raw {
+                                r: "0x".to_string(),
+                                type_id: uint256_type_id,
+                            };
+                            TraceWriter::register_return(&mut *self.writer, ret_val);
+                        }
+                    }
                     let ret_val = ValueRecord::Raw {
                         r: "0x".to_string(),
                         type_id: uint256_type_id,
@@ -1613,8 +1648,12 @@ impl EvmRecorder {
             while memory_trackers.len() < log.depth as usize {
                 memory_trackers.push(MemoryTracker::new());
             }
+            while jump_frames.len() < log.depth as usize {
+                jump_frames.push(Vec::new());
+            }
             let tracker_idx = (log.depth as usize).saturating_sub(1);
             let tracker = &mut stack_trackers[tracker_idx];
+            let jump_frames = &mut jump_frames[tracker_idx];
 
             // ------------------------------------------------------------------
             // Resolve source artifacts for the current call frame
@@ -1795,7 +1834,12 @@ impl EvmRecorder {
                                 );
                             }
 
-                            if let Some(ref concrete_stack) = log.stack {
+                            // Use the next step's stack for value lookup
+                            // (post-execution), matching `record_from_structlog`.
+                            let post_stack =
+                                struct_logs.get(i + 1).and_then(|next| next.stack.as_ref());
+
+                            if let Some(concrete_stack) = post_stack {
                                 for var in &in_scope {
                                     if let Some(val) =
                                         tracker.get_variable_value(&var.name, concrete_stack)
@@ -1824,33 +1868,36 @@ impl EvmRecorder {
                     }
                 }
 
-                // Jump type: internal calls / returns.
+                // Jump type: internal calls / returns.  Generated-code
+                // jumps are tracked but not recorded as user calls, matching
+                // `record_from_structlog`.
                 if let Some(entry) =
                     cur_source_map.and_then(|sm| sm.get_entry_for_pc(pc, cur_pc_to_idx))
                 {
                     match entry.jump_type {
                         JumpType::Into => {
-                            // Resolve the target function name via the
-                            // Solidity AST (mirror of the single-contract
-                            // path).  Lookahead handles solc-generated
-                            // function prologues (JUMPDEST + PUSH/POP) that
-                            // sit at the head of every internal function and
-                            // typically have no source map entry.
-                            let mut target_fn = cur_source_map.and_then(|source_map| {
-                                resolve_internal_call_target(
+                            if let Some(source_map) = cur_source_map
+                                && jump_lands_in_generated_code(
                                     struct_logs,
                                     i,
                                     source_map,
                                     cur_pc_to_idx,
+                                    source_contents_strs.len(),
                                     cur_solidity_ast,
                                 )
-                            });
-                            // Category 1 (M11): fall back to the JUMP's
-                            // *enclosing* user function when post-jump
-                            // lookahead lands in compiler-generated code.
-                            if target_fn.is_none() {
-                                target_fn = cur_source_map.and_then(|source_map| {
-                                    resolve_enclosing_function_for_jump(
+                            {
+                                jump_frames.push(JumpFrame::Generated);
+                            } else {
+                                jump_frames.push(JumpFrame::User);
+
+                                // Resolve the target function name via the
+                                // Solidity AST (mirror of the single-contract
+                                // path).  Lookahead handles solc-generated
+                                // function prologues (JUMPDEST + PUSH/POP) that
+                                // sit at the head of every internal function and
+                                // typically have no source map entry.
+                                let mut target_fn = cur_source_map.and_then(|source_map| {
+                                    resolve_internal_call_target(
                                         struct_logs,
                                         i,
                                         source_map,
@@ -1858,58 +1905,105 @@ impl EvmRecorder {
                                         cur_solidity_ast,
                                     )
                                 });
-                            }
-                            let fn_name = {
-                                if let Some(target_fn) = target_fn {
-                                    cur_solidity_ast
-                                        .map(|ast| ast.qualified_function_name(target_fn))
-                                        .unwrap_or_else(|| target_fn.name.clone())
-                                } else if let Some(next_log) = struct_logs.get(i + 1) {
-                                    let next_pc = next_log.pc as usize;
-                                    if let Some(next_loc) = cur_source_map.and_then(|sm| {
-                                        sm.resolve_pc(next_pc, cur_pc_to_idx, &source_contents_strs)
-                                    }) {
-                                        format!("fn_at_{}:{}", next_loc.file_index, next_loc.line)
-                                    } else {
-                                        format!("fn_at_pc_{}", next_log.pc)
-                                    }
-                                } else {
-                                    "unknown_fn".to_string()
+                                // Category 1 (M11): fall back to the JUMP's
+                                // *enclosing* user function when post-jump
+                                // lookahead lands in compiler-generated code.
+                                if target_fn.is_none() {
+                                    target_fn = cur_source_map.and_then(|source_map| {
+                                        resolve_enclosing_function_for_jump(
+                                            struct_logs,
+                                            i,
+                                            source_map,
+                                            cur_pc_to_idx,
+                                            cur_solidity_ast,
+                                        )
+                                    });
                                 }
-                            };
+                                let fn_name = {
+                                    if let Some(target_fn) = target_fn {
+                                        cur_solidity_ast
+                                            .map(|ast| ast.qualified_function_name(target_fn))
+                                            .unwrap_or_else(|| target_fn.name.clone())
+                                    } else if let Some(next_log) = struct_logs.get(i + 1) {
+                                        let next_pc = next_log.pc as usize;
+                                        if let Some(next_loc) = cur_source_map.and_then(|sm| {
+                                            sm.resolve_pc(
+                                                next_pc,
+                                                cur_pc_to_idx,
+                                                &source_contents_strs,
+                                            )
+                                        }) {
+                                            format!(
+                                                "fn_at_{}:{}",
+                                                next_loc.file_index, next_loc.line
+                                            )
+                                        } else {
+                                            format!("fn_at_pc_{}", next_log.pc)
+                                        }
+                                    } else {
+                                        "unknown_fn".to_string()
+                                    }
+                                };
 
-                            let fn_path = source_paths_paths
-                                .get(file_idx as usize)
-                                .copied()
-                                .unwrap_or(main_path);
-                            let fn_id = TraceWriter::ensure_function_id(
-                                &mut *self.writer,
-                                &fn_name,
-                                fn_path,
-                                Line(line as i64),
-                            );
-                            stage_internal_call_args(
-                                &mut *self.writer,
-                                tracker,
-                                target_fn,
-                                log.stack.as_deref(),
-                                1,
-                            );
-                            TraceWriter::register_call(&mut *self.writer, fn_id, vec![]);
+                                let fn_path = source_paths_paths
+                                    .get(file_idx as usize)
+                                    .copied()
+                                    .unwrap_or(main_path);
+                                let fn_id = TraceWriter::ensure_function_id(
+                                    &mut *self.writer,
+                                    &fn_name,
+                                    fn_path,
+                                    Line(line as i64),
+                                );
+                                stage_internal_call_args(
+                                    &mut *self.writer,
+                                    tracker,
+                                    target_fn,
+                                    log.stack.as_deref(),
+                                    1,
+                                );
+                                TraceWriter::register_call(&mut *self.writer, fn_id, vec![]);
+                                if !dispatcher_entry_seen {
+                                    dispatcher_entry_seen = true;
+                                    if target_fn.is_some() {
+                                        TraceWriter::mark_current_call_as_entry(&mut *self.writer)
+                                            .map_err(|error| eyre::eyre!("{error}"))?;
+                                    }
+                                }
+                            }
                         }
                         JumpType::OutOf => {
-                            let ret_val = ValueRecord::Raw {
-                                r: "0x".to_string(),
-                                type_id: uint256_type_id,
-                            };
-                            TraceWriter::register_return(&mut *self.writer, ret_val);
-                            tracker.reset();
+                            close_jump_frame(
+                                jump_frames,
+                                &mut *self.writer,
+                                tracker,
+                                log.stack.as_deref(),
+                                uint256_type_id,
+                            );
                         }
                         JumpType::Regular => {}
                     }
                 }
             } else if let Some(op) = opcode {
                 let _ = tracker.process_step(op, pc, source_offset, &[]);
+                // Jumps inside code with no user source (solc's generated
+                // helpers) still open and close frames: the `[out]` of a
+                // helper entered from user code is here.
+                if let Some(entry) =
+                    cur_source_map.and_then(|sm| sm.get_entry_for_pc(pc, cur_pc_to_idx))
+                {
+                    match entry.jump_type {
+                        JumpType::Into => jump_frames.push(JumpFrame::Generated),
+                        JumpType::OutOf => close_jump_frame(
+                            jump_frames,
+                            &mut *self.writer,
+                            tracker,
+                            log.stack.as_deref(),
+                            uint256_type_id,
+                        ),
+                        JumpType::Regular => {}
+                    }
+                }
             }
 
             // ------------------------------------------------------------------
@@ -2292,36 +2386,41 @@ fn precompile_name_for_address(addr_lower160: u64) -> Option<&'static str> {
     }
 }
 
+/// Initcode bytes a CREATE / CREATE2 frame will run, reconstructed from the
+/// creating step's stack (`offset` and `size`, below `value`) and memory.
+/// Bytes past the memory's current end read as zero, exactly as the EVM
+/// expands memory for the copy.  `None` when the step carries no memory
+/// (a replay run with `--no-memory`).
+pub fn create_frame_initcode(prev_log: Option<&StructLog>) -> Option<Vec<u8>> {
+    let log = prev_log?;
+    let (stack, words) = (log.stack.as_ref()?, log.memory.as_ref()?);
+    if stack.len() < 3 {
+        return None;
+    }
+    let as_usize = |v: &alloy::primitives::U256| usize::try_from(*v).ok();
+    let offset = as_usize(&stack[stack.len() - 2])?;
+    let size = as_usize(&stack[stack.len() - 3])?;
+    let memory: Vec<u8> = words
+        .iter()
+        .flat_map(|w| alloy::hex::decode(w).unwrap_or_default())
+        .collect();
+    Some(
+        (offset..offset.saturating_add(size))
+            .map(|i| memory.get(i).copied().unwrap_or(0))
+            .collect(),
+    )
+}
+
 /// The address a CREATE / CREATE2 frame's initcode is registered under, from the
 /// creating step: its stack names the initcode's `offset` and `size` (below `value`),
 /// and its memory holds the bytes.  Bytes past the memory's current end read as zero,
 /// exactly as the EVM expands memory for the copy.  `Address::ZERO`, the old
 /// placeholder, when the step carries no memory (a replay run with `--no-memory`).
-pub(crate) fn create_frame_address(prev_log: Option<&StructLog>) -> Address {
-    let Some(log) = prev_log else {
-        return Address::ZERO;
-    };
-    let (Some(stack), Some(words)) = (log.stack.as_ref(), log.memory.as_ref()) else {
-        return Address::ZERO;
-    };
-    if stack.len() < 3 {
-        return Address::ZERO;
+pub fn create_frame_address(prev_log: Option<&StructLog>) -> Address {
+    match create_frame_initcode(prev_log) {
+        Some(init_code) => crate::onchain::initcode_address(&init_code),
+        None => Address::ZERO,
     }
-    let as_usize = |v: &alloy::primitives::U256| usize::try_from(*v).ok();
-    let (Some(offset), Some(size)) = (
-        as_usize(&stack[stack.len() - 2]),
-        as_usize(&stack[stack.len() - 3]),
-    ) else {
-        return Address::ZERO;
-    };
-    let memory: Vec<u8> = words
-        .iter()
-        .flat_map(|w| alloy::hex::decode(w).unwrap_or_default())
-        .collect();
-    let init_code: Vec<u8> = (offset..offset.saturating_add(size))
-        .map(|i| memory.get(i).copied().unwrap_or(0))
-        .collect();
-    crate::onchain::initcode_address(&init_code)
 }
 
 /// Detect a CALL / STATICCALL / DELEGATECALL targeting one of the EVM
