@@ -29,10 +29,17 @@ cargo build
 Record a trace from a Solidity source file:
 
 ```bash
-codetracer-evm-recorder record <solidity-file> --out-dir <dir> [--function <name>]
+codetracer-evm-recorder record <solidity-file> --out-dir <dir> [--function <name|signature>] [--contract <name>]
 # Produces a CTFS .ct bundle in <dir>.
-# --function selects the entry point to trace (defaults to `run`, or the first
-# non-constructor function if `run` is not present).
+# --function selects the entry point to trace. Pass a bare name (`compute`)
+# or a full signature (`pick(uint256)`) to choose an overload. When omitted,
+# the recorder defaults to `run`, or the first non-constructor function if
+# `run` is not present. An unknown or overloaded `--function` is an error
+# that lists the available functions or matching signatures.
+# --contract selects which deployable contract to record when the source
+# file contains more than one. Interfaces, libraries, and abstract
+# contracts are not deployable. When omitted, the recorder uses the
+# contract named like the file, or the only deployable contract.
 ```
 
 Replay an on-chain transaction:

@@ -15,7 +15,8 @@
 //! ```text
 //! codetracer-evm-recorder record <solidity-file> \
 //!     --out-dir <output-dir> \
-//!     [--function <name>]
+//!     [--function <name|signature>] \
+//!     [--contract <name>]
 //!
 //! codetracer-evm-recorder trace-onchain <tx-hash> \
 //!     --rpc-url <archive-endpoint> \
@@ -30,9 +31,11 @@
 //! The `record` subcommand will:
 //! 1. Compile `<solidity-file>` with `solc --combined-json`.
 //! 2. Spin up a local Anvil node (with `--steps-tracing`).
-//! 3. Deploy the first contract found in the compiled output.
-//! 4. Call `--function` (defaults to `run`, falls back to the first
-//!    non-constructor function in the ABI).
+//! 3. Deploy the contract named like the source file, the only
+//!    deployable contract, or the one named by `--contract`.
+//! 4. Call `--function` (a name or a full signature). When the flag is
+//!    omitted, default to `run`, or the first non-constructor function
+//!    if `run` is not present.
 //! 5. Fetch `debug_traceTransaction` structlogs.
 //! 6. Run the [`EvmRecorder`] pipeline.
 //! 7. Write the CTFS bundle into `--out-dir`.
@@ -283,12 +286,25 @@ struct RecordArgs {
     #[arg(long, hide = true, value_name = "PATH")]
     trace_dir: Option<PathBuf>,
 
-    /// Name of the function to call (without argument types or parentheses).
+    /// Name of the contract to deploy.
     ///
-    /// Defaults to `run`. If a function named `run` does not exist in the
-    /// ABI, the first non-constructor function is used instead.
-    #[arg(long, default_value = "run")]
-    function: String,
+    /// When omitted, the recorder deploys the contract whose name matches
+    /// the source-file stem. If no contract has that name and exactly one
+    /// deployable contract is present, that contract is used. Interfaces,
+    /// libraries, and abstract contracts are not deployable. When several
+    /// deployable contracts remain, `--contract` is required.
+    #[arg(long, value_name = "NAME")]
+    contract: Option<String>,
+
+    /// Function to call: a bare name (`pick`) or a full signature
+    /// (`pick(uint256)`).
+    ///
+    /// When omitted, defaults to `run`. If a function named `run` does not
+    /// exist in the ABI, the first non-constructor function is used
+    /// instead. An explicit name that is missing or overloaded is an
+    /// error; pass the full signature to choose an overload.
+    #[arg(long, value_name = "NAME|SIGNATURE")]
+    function: Option<String>,
 
     /// Optional caller address (`0x...` hex) used as the `from` account
     /// for the function-call transaction.
@@ -802,11 +818,12 @@ async fn record(args: RecordArgs) -> Result<()> {
         .context("failed to parse Solidity AST from solc output")?;
 
     // -----------------------------------------------------------------------
-    // 2. Extract the first contract from the compiled output
+    // 2. Select the contract to deploy
     //
     // solc --combined-json keys look like "path/to/File.sol:ContractName".
-    // We pick the contract whose name matches the stem of the source file
-    // (common convention), or fall back to the first available contract.
+    // Prefer `--contract`, then a deployable contract named like the file,
+    // then the only deployable contract. Several remaining candidates are
+    // an error that lists them.
     // -----------------------------------------------------------------------
     let contracts = compiled["contracts"]
         .as_object()
@@ -817,13 +834,8 @@ async fn record(args: RecordArgs) -> Result<()> {
         .and_then(|s| s.to_str())
         .unwrap_or("Contract");
 
-    // Prefer a contract whose key ends with ":<FileStem>" (canonical convention).
-    let preferred_suffix = format!(":{}", file_stem);
-    let (contract_key, contract_json) = contracts
-        .iter()
-        .find(|(k, _)| k.ends_with(&preferred_suffix))
-        .or_else(|| contracts.iter().next())
-        .ok_or_else(|| eyre::eyre!("no contracts found in solc output"))?;
+    let (contract_key, contract_json) =
+        select_contract(contracts, &compiled, file_stem, args.contract.as_deref())?;
 
     // Extract the contract name for use as the recorder's program label.
     let contract_name = contract_key.split(':').next_back().unwrap_or(file_stem);
@@ -895,8 +907,6 @@ async fn record(args: RecordArgs) -> Result<()> {
         ));
     };
 
-    let function_name = resolve_function_name(&abi, &args.function);
-
     // Build the canonical function signature (`name(t1,t2,...)`) from
     // the ABI entry so we can compute the correct selector AND
     // auto-encode default arguments for simple primitive parameter
@@ -904,7 +914,8 @@ async fn record(args: RecordArgs) -> Result<()> {
     // `setValue(uint256)` directly from a fixture, which is required
     // to drive access-control failure paths (e.g. the `onlyOwner`
     // modifier test) where the wrapped function takes a parameter.
-    let (call_signature, encoded_args) = build_call_signature_and_args(&abi, &function_name)?;
+    let (call_signature, encoded_args) =
+        build_call_signature_and_args(&abi, args.function.as_deref())?;
     eprintln!(
         "Calling function: {} on contract {}",
         call_signature, contract_name
@@ -1345,14 +1356,15 @@ async fn record_yul(args: RecordArgs, source_path: &Path, out_dir: &Path) -> Res
 // ---------------------------------------------------------------------------
 
 /// Build the canonical function call signature (e.g. `setValue(uint256)`)
-/// and the ABI-encoded calldata args for the function named `function_name`.
+/// and the ABI-encoded calldata args for the requested function.
 ///
-/// Falls back to `name()` (no args) when the ABI entry is missing — that
-/// preserves the old behaviour for callers that don't depend on ABI
-/// lookup.  For parameterised functions we synthesise sensible defaults
-/// for the few primitive shapes the CLI currently encodes
-/// (see [`encode_default_arg_value`]); anything else returns an error
-/// asking the caller to provide a no-argument entry-point function.
+/// `requested` is `None` when `--function` was omitted: the recorder then
+/// defaults to `run`, or to the first non-constructor function if `run` is
+/// absent. An explicit name or signature must match exactly one ABI entry.
+/// For parameterised functions we synthesise sensible defaults for the
+/// shapes the CLI currently encodes (see [`default_sol_value`]); anything
+/// else returns an error asking the caller to provide a no-argument
+/// entry-point function.
 ///
 /// This generality matters because some test fixtures need to hit the
 /// failing branch of a guarded function (e.g. an `onlyOwner` modifier
@@ -1361,31 +1373,36 @@ async fn record_yul(args: RecordArgs, source_path: &Path, out_dir: &Path) -> Res
 /// (`test_modifier_failing_path_emits_error_event`) relies on this.
 fn build_call_signature_and_args(
     abi: &[serde_json::Value],
-    function_name: &str,
+    requested: Option<&str>,
 ) -> Result<(String, Vec<u8>)> {
-    // Find the matching ABI entry, if any.
-    let entry = abi.iter().find(|item| {
-        item.get("type").and_then(|v| v.as_str()) == Some("function")
-            && item.get("name").and_then(|v| v.as_str()) == Some(function_name)
-    });
+    let entry = resolve_function_entry(abi, requested)?;
+    let function_name = entry
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("<unknown>");
 
     let inputs: &[serde_json::Value] = entry
-        .and_then(|e| e.get("inputs"))
+        .get("inputs")
         .and_then(|v| v.as_array())
         .map(|a| a.as_slice())
         .unwrap_or(&[]);
 
-    // Build the canonical signature: name(t1,t2,...).
-    let type_list: Vec<&str> = inputs
-        .iter()
-        .map(|p| p.get("type").and_then(|v| v.as_str()).unwrap_or(""))
-        .collect();
+    let type_list: Vec<String> = inputs.iter().map(abi_param_type).collect();
     let signature = format!("{}({})", function_name, type_list.join(","));
 
-    // Encode each argument with a sensible default.
-    let mut encoded = Vec::with_capacity(inputs.len() * 32);
+    let mut values = Vec::with_capacity(type_list.len());
     for (idx, ty) in type_list.iter().enumerate() {
-        let bytes = encode_default_arg_value(ty).ok_or_else(|| {
+        let parsed = parse_abi_type(ty).map_err(|e| {
+            eyre::eyre!(
+                "function `{}` parameter #{} has type `{}` for which the CLI \
+                 cannot synthesise a default value ({e}); pass a parameterless \
+                 wrapper as the entry-point",
+                function_name,
+                idx,
+                ty
+            )
+        })?;
+        let value = default_sol_value(&parsed).ok_or_else(|| {
             eyre::eyre!(
                 "function `{}` parameter #{} has type `{}` for which the CLI \
                  cannot synthesise a default value; pass a parameterless \
@@ -1395,9 +1412,167 @@ fn build_call_signature_and_args(
                 ty
             )
         })?;
-        encoded.extend_from_slice(&bytes);
+        values.push(value);
     }
+    let encoded = alloy::dyn_abi::DynSolValue::Tuple(values).abi_encode_params();
     Ok((signature, encoded))
+}
+
+/// Canonical ABI type of one function parameter, expanding tuples.
+fn abi_param_type(param: &serde_json::Value) -> String {
+    let ty = param.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    if ty == "tuple" || ty.starts_with("tuple[") {
+        let inner = param
+            .get("components")
+            .and_then(|v| v.as_array())
+            .map(|components| {
+                components
+                    .iter()
+                    .map(abi_param_type)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .unwrap_or_default();
+        let suffix = ty.strip_prefix("tuple").unwrap_or("");
+        format!("({inner}){suffix}")
+    } else {
+        ty.to_string()
+    }
+}
+
+fn parse_abi_type(ty: &str) -> Result<alloy::dyn_abi::DynSolType> {
+    let normalised = if ty == "address payable" {
+        "address"
+    } else {
+        ty
+    };
+    alloy::dyn_abi::DynSolType::parse(normalised).map_err(|e| eyre::eyre!("{e}"))
+}
+
+/// Resolve `--function` against the contract ABI.
+///
+/// `None` keeps the historical default (`run`, otherwise the first
+/// function). `Some` requires a unique name or an exact signature.
+fn resolve_function_entry<'a>(
+    abi: &'a [serde_json::Value],
+    requested: Option<&str>,
+) -> Result<&'a serde_json::Value> {
+    let functions: Vec<&serde_json::Value> = abi
+        .iter()
+        .filter(|item| item.get("type").and_then(|v| v.as_str()) == Some("function"))
+        .collect();
+
+    if functions.is_empty() {
+        return Err(eyre::eyre!(
+            "contract ABI has no callable functions to record"
+        ));
+    }
+
+    let requested = match requested {
+        Some(value) => value.trim(),
+        None => {
+            let run_matches: Vec<_> = functions
+                .iter()
+                .copied()
+                .filter(|item| item.get("name").and_then(|v| v.as_str()) == Some("run"))
+                .collect();
+            return match run_matches.as_slice() {
+                [only] => Ok(*only),
+                [] => {
+                    let first_name = functions[0]
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let first_matches: Vec<_> = functions
+                        .iter()
+                        .copied()
+                        .filter(|item| {
+                            item.get("name").and_then(|v| v.as_str()) == Some(first_name)
+                        })
+                        .collect();
+                    match first_matches.as_slice() {
+                        [only] => Ok(*only),
+                        many => Err(eyre::eyre!(
+                            "function `{first_name}` is overloaded; matching signatures: {}",
+                            join_signatures(many)
+                        )),
+                    }
+                }
+                many => Err(eyre::eyre!(
+                    "function `run` is overloaded; matching signatures: {}",
+                    join_signatures(many)
+                )),
+            };
+        }
+    };
+
+    if requested.is_empty() {
+        return Err(eyre::eyre!(
+            "empty --function; available functions: {}",
+            join_signatures(&functions)
+        ));
+    }
+
+    if requested.contains('(') {
+        let wanted = canonical_signature(requested);
+        let matches: Vec<_> = functions
+            .iter()
+            .copied()
+            .filter(|item| canonical_signature(&abi_function_signature(item)) == wanted)
+            .collect();
+        return match matches.as_slice() {
+            [only] => Ok(*only),
+            [] => Err(eyre::eyre!(
+                "unknown function `{requested}`; available functions: {}",
+                join_signatures(&functions)
+            )),
+            many => Err(eyre::eyre!(
+                "function `{requested}` is ambiguous; matching signatures: {}",
+                join_signatures(many)
+            )),
+        };
+    }
+
+    let matches: Vec<_> = functions
+        .iter()
+        .copied()
+        .filter(|item| item.get("name").and_then(|v| v.as_str()) == Some(requested))
+        .collect();
+    match matches.as_slice() {
+        [only] => Ok(*only),
+        [] => Err(eyre::eyre!(
+            "unknown function `{requested}`; available functions: {}",
+            join_signatures(&functions)
+        )),
+        many => Err(eyre::eyre!(
+            "function `{requested}` is overloaded; matching signatures: {}",
+            join_signatures(many)
+        )),
+    }
+}
+
+fn abi_function_signature(item: &serde_json::Value) -> String {
+    let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    let types: Vec<String> = item
+        .get("inputs")
+        .and_then(|v| v.as_array())
+        .map(|inputs| inputs.iter().map(abi_param_type).collect())
+        .unwrap_or_default();
+    format!("{}({})", name, types.join(","))
+}
+
+fn canonical_signature(signature: &str) -> String {
+    signature.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+fn join_signatures(entries: &[&serde_json::Value]) -> String {
+    let mut signatures: Vec<String> = entries
+        .iter()
+        .map(|item| abi_function_signature(item))
+        .collect();
+    signatures.sort();
+    signatures.dedup();
+    signatures.join(", ")
 }
 
 /// Parse a `--value` argument into a `U256` wei amount.
@@ -1422,59 +1597,173 @@ fn parse_value_wei(s: &str) -> Result<alloy::primitives::U256> {
     }
 }
 
-/// Encode a default value for the given Solidity ABI type.  Currently
-/// supports `uint*` / `int*` (defaults to `7` — non-zero and small,
-/// matching the canonical fixture pattern), `bool` (false) and
-/// `address` (zero address).  Returns `None` for any other type so
-/// the caller surfaces a precise diagnostic.
-fn encode_default_arg_value(ty: &str) -> Option<[u8; 32]> {
-    let mut buf = [0u8; 32];
-    if ty.starts_with("uint") || ty.starts_with("int") {
-        // Default to 7 — small, non-zero, matches the modifier_test
-        // fixture's expected `setValue(7)` invocation.
-        buf[31] = 7;
-        Some(buf)
-    } else if ty == "bool" || ty == "address" || ty == "address payable" {
-        // bool: false; address[ payable]: zero-padded.
-        Some(buf)
-    } else if let Some(rest) = ty.strip_prefix("bytes") {
-        // bytes1..bytes32: zero-padded fixed-size bytes default.
-        if rest
-            .parse::<u32>()
-            .ok()
-            .is_some_and(|n| (1..=32).contains(&n))
-        {
-            return Some(buf);
+/// Default ABI value for types the CLI can synthesise.
+///
+/// Scalars keep the historical defaults: `uint*` / `int*` use `7`, `bool`
+/// is false, `address` is the zero address, and `bytesN` is zero.
+/// Dynamic arrays default to empty; fixed arrays default to `N` copies of
+/// the element default. Returns `None` for any other type so the caller
+/// surfaces a precise diagnostic.
+fn default_sol_value(ty: &alloy::dyn_abi::DynSolType) -> Option<alloy::dyn_abi::DynSolValue> {
+    use alloy::dyn_abi::{DynSolType, DynSolValue};
+    match ty {
+        DynSolType::Bool => Some(DynSolValue::Bool(false)),
+        DynSolType::Uint(bits) => Some(DynSolValue::Uint(alloy::primitives::U256::from(7), *bits)),
+        DynSolType::Int(bits) => {
+            let value = alloy::primitives::I256::try_from(7i64).ok()?;
+            Some(DynSolValue::Int(value, *bits))
         }
-        None
-    } else {
-        None
+        DynSolType::Address => Some(DynSolValue::Address(alloy::primitives::Address::ZERO)),
+        DynSolType::FixedBytes(size) => Some(DynSolValue::FixedBytes(
+            alloy::primitives::B256::ZERO,
+            *size,
+        )),
+        DynSolType::Array(inner) => {
+            default_sol_value(inner)?;
+            Some(DynSolValue::Array(Vec::new()))
+        }
+        DynSolType::FixedArray(inner, len) => {
+            let element = default_sol_value(inner)?;
+            Some(DynSolValue::FixedArray(vec![element; *len]))
+        }
+        _ => None,
     }
 }
 
-/// Find the function name to call.
+/// Select the compiled contract to deploy.
 ///
-/// Looks for a function named `preferred` in the ABI; if not found, returns
-/// the name of the first non-constructor function. Panics if no callable
-/// function exists.
-fn resolve_function_name(abi: &[serde_json::Value], preferred: &str) -> String {
-    // Collect all callable functions (type == "function").
-    let functions: Vec<&str> = abi
+/// `--contract` wins when given. Otherwise a deployable contract named
+/// like the source file is used, then the only deployable contract.
+/// Interfaces, libraries, and abstract contracts are skipped. Several
+/// remaining candidates produce an error that lists them.
+fn select_contract<'a>(
+    contracts: &'a serde_json::Map<String, serde_json::Value>,
+    compiled: &serde_json::Value,
+    file_stem: &str,
+    requested: Option<&str>,
+) -> Result<(&'a String, &'a serde_json::Value)> {
+    let kinds = contract_kinds_from_ast(compiled);
+    let mut deployable: Vec<(&String, &serde_json::Value)> = contracts
         .iter()
-        .filter(|item| item.get("type").and_then(|v| v.as_str()) == Some("function"))
-        .filter_map(|item| item.get("name").and_then(|v| v.as_str()))
+        .filter(|(key, json)| contract_is_deployable(key, json, &kinds))
         .collect();
+    deployable.sort_by(|a, b| contract_name_of(a.0).cmp(contract_name_of(b.0)));
 
-    // Return the preferred function if present.
-    if functions.contains(&preferred) {
-        return preferred.to_string();
+    if let Some(name) = requested.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(found) = contracts
+            .iter()
+            .find(|(key, _)| contract_name_of(key) == name)
+        {
+            if contract_is_deployable(found.0, found.1, &kinds) {
+                return Ok(found);
+            }
+            return Err(eyre::eyre!(
+                "contract `{name}` is not deployable (interfaces, libraries, \
+                 and abstract contracts cannot be recorded); deployable contracts: {}",
+                list_contract_names(&deployable)
+            ));
+        }
+        return Err(eyre::eyre!(
+            "unknown contract `{name}`; deployable contracts: {}",
+            list_contract_names(&deployable)
+        ));
     }
 
-    // Fall back to the first available function.
-    functions
-        .first()
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| preferred.to_string())
+    if let Some(found) = deployable
+        .iter()
+        .copied()
+        .find(|(key, _)| contract_name_of(key) == file_stem)
+    {
+        return Ok(found);
+    }
+
+    match deployable.as_slice() {
+        [only] => Ok(*only),
+        [] => Err(eyre::eyre!(
+            "no deployable contracts found in solc output \
+             (interfaces, libraries, and abstract contracts cannot be recorded)"
+        )),
+        many => Err(eyre::eyre!(
+            "several deployable contracts and none named `{file_stem}`; \
+             pass --contract <NAME>. Candidates: {}",
+            list_contract_names(many)
+        )),
+    }
+}
+
+fn contract_name_of(key: &str) -> &str {
+    key.split(':').next_back().unwrap_or(key)
+}
+
+fn list_contract_names(contracts: &[(&String, &serde_json::Value)]) -> String {
+    contracts
+        .iter()
+        .map(|(key, _)| contract_name_of(key).to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn contract_is_deployable(
+    key: &str,
+    json: &serde_json::Value,
+    kinds: &std::collections::HashMap<String, ContractKind>,
+) -> bool {
+    let name = contract_name_of(key);
+    if let Some(kind) = kinds.get(name)
+        && (kind.abstract_contract || kind.kind != "contract")
+    {
+        return false;
+    }
+    json.get("bin")
+        .and_then(|v| v.as_str())
+        .is_some_and(|bin| !bin.is_empty())
+}
+
+#[derive(Debug, Clone)]
+struct ContractKind {
+    kind: String,
+    abstract_contract: bool,
+}
+
+fn contract_kinds_from_ast(
+    compiled: &serde_json::Value,
+) -> std::collections::HashMap<String, ContractKind> {
+    let mut kinds = std::collections::HashMap::new();
+    let Some(sources) = compiled.get("sources").and_then(|v| v.as_object()) else {
+        return kinds;
+    };
+    for source in sources.values() {
+        let Some(nodes) = source
+            .get("AST")
+            .and_then(|ast| ast.get("nodes"))
+            .and_then(|v| v.as_array())
+        else {
+            continue;
+        };
+        for node in nodes {
+            if node.get("nodeType").and_then(|v| v.as_str()) != Some("ContractDefinition") {
+                continue;
+            }
+            let Some(name) = node.get("name").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            kinds.insert(
+                name.to_string(),
+                ContractKind {
+                    kind: node
+                        .get("contractKind")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("contract")
+                        .to_string(),
+                    abstract_contract: node
+                        .get("abstract")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
+                },
+            );
+        }
+    }
+    kinds
 }
 
 /// Encode default constructor arguments for well-known patterns.
@@ -1517,7 +1806,10 @@ fn encode_constructor_args(abi: &[serde_json::Value], contract_name: &str) -> Re
     // which matches the canonical flow-test contract pattern.
     if inputs.len() == 1 {
         let type_str = inputs[0].get("type").and_then(|v| v.as_str()).unwrap_or("");
-        if type_str.starts_with("uint") {
+        if parse_abi_type(type_str)
+            .ok()
+            .is_some_and(|ty| matches!(ty, alloy::dyn_abi::DynSolType::Uint(_)))
+        {
             // ABI-encode a single uint256(10): 32-byte big-endian
             let mut encoded = vec![0u8; 32];
             encoded[31] = 10;
