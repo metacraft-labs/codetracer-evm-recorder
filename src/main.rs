@@ -855,7 +855,15 @@ async fn record(args: RecordArgs) -> Result<()> {
 
     // Artifacts for every contract solc emitted, so CREATE / CALL /
     // DELEGATECALL frames can switch maps with the code that is running.
-    let compiled_contracts = compiled_contracts_from_json(contracts)?;
+    // Contracts whose bytecode still holds a library placeholder are kept
+    // as undecoded entries and skipped unless a frame actually needs them.
+    let mut compiled_contracts = compiled_contracts_from_json(contracts)?;
+    attach_immutable_references(
+        &solc_cmd,
+        &source_paths,
+        &source_contents,
+        &mut compiled_contracts,
+    )?;
 
     // -----------------------------------------------------------------------
     // 3. Determine which function to call
@@ -1034,10 +1042,10 @@ async fn record(args: RecordArgs) -> Result<()> {
     // The db-backend resolves source paths from trace_paths.json relative to
     // the trace workdir. By writing and copying the source files into
     // out_dir we ensure the path remains valid even when the caller moves
-    // the trace around.  Imports keep their path relative to the recorded
-    // file's directory so a subfolder layout survives the copy.
+    // the trace around.  Each source gets its own path under the output
+    // folder, including imports that live outside the recorded file.
     // -----------------------------------------------------------------------
-    copy_compilation_sources(out_dir, &source_path, &source_paths)?;
+    copy_compilation_sources(out_dir, &source_paths)?;
     let source_filename = source_path
         .file_name()
         .ok_or_else(|| eyre::eyre!("source path has no filename component"))?;
@@ -1067,13 +1075,19 @@ async fn record(args: RecordArgs) -> Result<()> {
     // multi-contract recorder then emits no step for them rather than
     // attributing their PCs to a known file.
     let mut registry = ContractRegistry::new();
-    let entry_artifacts = compiled_contracts
+    let compiled_entry = compiled_contracts
         .iter()
         .find(|c| c.key == *contract_key)
         .ok_or_else(|| {
             eyre::eyre!("compiled artifacts missing for entry contract {contract_name}")
-        })?
-        .runtime_artifacts(&source_paths, &source_contents, Some(&solidity_ast))?;
+        })?;
+    if !compiled_entry.decoded {
+        return Err(eyre::eyre!(
+            "entry contract {contract_name} has unlinked library bytecode and cannot be recorded"
+        ));
+    }
+    let entry_artifacts =
+        compiled_entry.runtime_artifacts(&source_paths, &source_contents, Some(&solidity_ast))?;
     registry.register(contract_address, entry_artifacts);
     register_executed_frames(
         &mut registry,
@@ -1545,6 +1559,14 @@ struct CompiledContract {
     creation_source_map: SourceMap,
     runtime_source_map: SourceMap,
     storage_layout: Option<StorageLayout>,
+    /// Runtime immutable ranges `(start, length)` from solc, empty when the
+    /// contract has none. Used to match deployed code whose immutables were
+    /// filled in at construction.
+    immutables: Vec<(usize, usize)>,
+    /// False when the hex still contains a library placeholder `__$...$__`
+    /// or otherwise could not be decoded. Such a contract is skipped unless
+    /// it is the one being recorded.
+    decoded: bool,
 }
 
 impl CompiledContract {
@@ -1629,6 +1651,25 @@ fn compilation_sources_in_solc_order(
         })
         .collect();
     if by_id.is_empty() {
+        // solc 0.8.19 and older omit `sources.<path>.id`. `sourceList` is
+        // the source-map order on those releases.
+        if let Some(list) = compiled.get("sourceList").and_then(|v| v.as_array()) {
+            by_id = list
+                .iter()
+                .enumerate()
+                .filter_map(|(id, v)| v.as_str().map(|p| (id as u64, p.to_string())))
+                .collect();
+        }
+    }
+    if by_id.is_empty() {
+        if sources.len() > 1 {
+            return Err(eyre::eyre!(
+                "solc combined-json listed {} sources but neither source ids nor sourceList; \
+                 refusing to record only {}",
+                sources.len(),
+                main_source.display()
+            ));
+        }
         let contents = std::fs::read_to_string(main_source)
             .with_context(|| format!("failed to read source file: {}", main_source.display()))?;
         return Ok((vec![main_source.to_path_buf()], vec![contents]));
@@ -1654,6 +1695,14 @@ fn resolve_solc_source_path(key: &str, main_source: &Path) -> Result<PathBuf> {
             .canonicalize()
             .with_context(|| format!("source file not found: {}", candidate.display()));
     }
+    // solc names sources relative to the working directory (or `--base-path`).
+    // Resolving the bare file name beside the recorded file turns
+    // `src/lib/Lib.sol` into `src/Lib.sol` when both exist.
+    if candidate.exists() {
+        return candidate
+            .canonicalize()
+            .with_context(|| format!("source file not found: {}", candidate.display()));
+    }
     if let Some(parent) = main_source.parent() {
         let joined = parent.join(&candidate);
         if joined.exists() {
@@ -1661,21 +1710,6 @@ fn resolve_solc_source_path(key: &str, main_source: &Path) -> Result<PathBuf> {
                 .canonicalize()
                 .with_context(|| format!("source file not found: {}", joined.display()));
         }
-        // solc sometimes names the imported file by its path relative to
-        // the recorded file (`lib/Lib.sol`) and sometimes by basename.
-        if let Some(name) = candidate.file_name() {
-            let by_name = parent.join(name);
-            if by_name.exists() {
-                return by_name
-                    .canonicalize()
-                    .with_context(|| format!("source file not found: {}", by_name.display()));
-            }
-        }
-    }
-    if candidate.exists() {
-        return candidate
-            .canonicalize()
-            .with_context(|| format!("source file not found: {}", candidate.display()));
     }
     Err(eyre::eyre!(
         "compilation source {key} could not be resolved from {}",
@@ -1694,18 +1728,39 @@ fn compiled_contracts_from_json(
         if creation_hex.is_empty() && runtime_hex.is_empty() {
             continue;
         }
-        let creation_bytecode = if creation_hex.is_empty() {
+        // An unused import can still emit a contract that calls a public
+        // library. solc leaves `__$...$__` in that bytecode until the
+        // library is linked; decoding every contract up front would abort
+        // a recording that never runs the unused one.
+        let placeholder = bytecode_has_library_placeholder(creation_hex)
+            || bytecode_has_library_placeholder(runtime_hex);
+        let creation_bytecode = if creation_hex.is_empty() || placeholder {
             Vec::new()
         } else {
-            alloy::hex::decode(creation_hex)
-                .with_context(|| format!("invalid creation bytecode hex for {key}"))?
+            alloy::hex::decode(creation_hex).unwrap_or_default()
         };
-        let runtime_bytecode = if runtime_hex.is_empty() {
+        let runtime_bytecode = if runtime_hex.is_empty() || placeholder {
             Vec::new()
         } else {
-            alloy::hex::decode(runtime_hex)
-                .with_context(|| format!("invalid runtime bytecode hex for {key}"))?
+            alloy::hex::decode(runtime_hex).unwrap_or_default()
         };
+        let decoded = !placeholder
+            && (creation_hex.is_empty() || !creation_bytecode.is_empty())
+            && (runtime_hex.is_empty() || !runtime_bytecode.is_empty());
+        if !decoded {
+            out.push(CompiledContract {
+                key: key.clone(),
+                name,
+                creation_bytecode: Vec::new(),
+                runtime_bytecode: Vec::new(),
+                creation_source_map: SourceMap::parse(""),
+                runtime_source_map: SourceMap::parse(""),
+                storage_layout: None,
+                immutables: Vec::new(),
+                decoded: false,
+            });
+            continue;
+        }
         if creation_bytecode.is_empty() && runtime_bytecode.is_empty() {
             continue;
         }
@@ -1729,6 +1784,8 @@ fn compiled_contracts_from_json(
             creation_source_map,
             runtime_source_map,
             storage_layout,
+            immutables: Vec::new(),
+            decoded: true,
         });
     }
     Ok(out)
@@ -1736,17 +1793,17 @@ fn compiled_contracts_from_json(
 
 /// Copy every compilation source into `out_dir`, preserving the path of
 /// each import relative to the recorded file's directory.
-fn copy_compilation_sources(
-    out_dir: &Path,
-    main_source: &Path,
-    source_paths: &[PathBuf],
-) -> Result<()> {
-    let base = main_source.parent().unwrap_or_else(|| Path::new("."));
-    for path in source_paths {
-        let relative = path
-            .strip_prefix(base)
-            .unwrap_or_else(|_| Path::new(path.file_name().unwrap_or_else(|| path.as_os_str())));
-        let dest = out_dir.join(relative);
+fn copy_compilation_sources(out_dir: &Path, source_paths: &[PathBuf]) -> Result<()> {
+    let relatives = unique_copy_relatives(source_paths);
+    for (path, relative) in source_paths.iter().zip(relatives) {
+        let dest = out_dir.join(&relative);
+        if !dest.starts_with(out_dir) {
+            return Err(eyre::eyre!(
+                "refusing to copy source {} outside the output folder {}",
+                path.display(),
+                out_dir.display()
+            ));
+        }
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent).with_context(|| {
                 format!("cannot create source copy directory: {}", parent.display())
@@ -1763,13 +1820,77 @@ fn copy_compilation_sources(
     Ok(())
 }
 
+/// Relative paths under the output folder, one per source, never leaving it.
+/// Files that share a basename (`../a/IERC20.sol` and `../b/IERC20.sol`) keep
+/// the directories that distinguish them.
+fn unique_copy_relatives(source_paths: &[PathBuf]) -> Vec<PathBuf> {
+    let canonical: Vec<PathBuf> = source_paths
+        .iter()
+        .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()))
+        .collect();
+    let ancestor = common_ancestor(&canonical);
+    canonical
+        .iter()
+        .map(|path| {
+            let relative = ancestor
+                .as_ref()
+                .and_then(|base| path.strip_prefix(base).ok())
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| {
+                    path.file_name()
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| PathBuf::from("source.sol"))
+                });
+            sanitize_relative(&relative)
+        })
+        .collect()
+}
+
+fn common_ancestor(paths: &[PathBuf]) -> Option<PathBuf> {
+    let mut iter = paths.iter();
+    let mut ancestor = iter.next()?.clone();
+    for path in iter {
+        while !path.starts_with(&ancestor) {
+            if !ancestor.pop() {
+                return None;
+            }
+        }
+    }
+    if ancestor.as_os_str().is_empty() {
+        None
+    } else {
+        Some(ancestor)
+    }
+}
+
+fn sanitize_relative(relative: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in relative.components() {
+        match component {
+            std::path::Component::Normal(part) => out.push(part),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => out.push("__up"),
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => {}
+        }
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from("source.sol")
+    } else {
+        out
+    }
+}
+
 fn match_creation_contract<'a>(
     initcode: &[u8],
     contracts: &'a [CompiledContract],
 ) -> Option<&'a CompiledContract> {
     contracts
         .iter()
-        .filter(|c| !c.creation_bytecode.is_empty() && initcode.starts_with(&c.creation_bytecode))
+        .filter(|c| {
+            c.decoded
+                && !c.creation_bytecode.is_empty()
+                && initcode.starts_with(&c.creation_bytecode)
+        })
         .max_by_key(|c| c.creation_bytecode.len())
 }
 
@@ -1777,9 +1898,120 @@ fn match_runtime_contract<'a>(
     code: &[u8],
     contracts: &'a [CompiledContract],
 ) -> Option<&'a CompiledContract> {
-    contracts
+    if let Some(exact) = contracts
         .iter()
-        .find(|c| !c.runtime_bytecode.is_empty() && c.runtime_bytecode == code)
+        .find(|c| c.decoded && !c.runtime_bytecode.is_empty() && c.runtime_bytecode == code)
+    {
+        return Some(exact);
+    }
+    // Deployed code with immutables differs from solc's runtime image.
+    // Reuse the on-chain comparison, which masks those ranges first.
+    let code_len = codetracer_evm_recorder::source_fetcher::strip_cbor_metadata_len(code);
+    let metadata = &code[code_len..];
+    contracts.iter().find(|c| {
+        if !c.decoded || c.runtime_bytecode.is_empty() {
+            return false;
+        }
+        onchain::deployed_code_matches_recompile(&c.runtime_bytecode, metadata, code, &c.immutables)
+            || onchain::deployed_code_matches_recompile(
+                &c.runtime_bytecode,
+                &[],
+                code,
+                &c.immutables,
+            )
+    })
+}
+
+fn bytecode_has_library_placeholder(hex: &str) -> bool {
+    hex.contains("__$")
+}
+
+/// Fill [`CompiledContract::immutables`] from a standard-json compile of the
+/// same sources. Combined-json does not report immutable references.
+fn attach_immutable_references(
+    solc_cmd: &str,
+    source_paths: &[PathBuf],
+    source_contents: &[String],
+    contracts: &mut [CompiledContract],
+) -> Result<()> {
+    if contracts.iter().all(|c| !c.decoded) {
+        return Ok(());
+    }
+    let mut sources = serde_json::Map::new();
+    for (path, contents) in source_paths.iter().zip(source_contents) {
+        sources.insert(
+            path.to_string_lossy().into_owned(),
+            serde_json::json!({ "content": contents }),
+        );
+    }
+    let input = serde_json::json!({
+        "language": "Solidity",
+        "sources": sources,
+        "settings": {
+            "metadata": { "appendCBOR": false },
+            "outputSelection": {
+                "*": { "*": ["evm.deployedBytecode.immutableReferences"] }
+            }
+        }
+    });
+    let mut child = Command::new(solc_cmd)
+        .arg("--standard-json")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .with_context(|| format!("failed to run solc --standard-json ({solc_cmd})"))?;
+    {
+        use std::io::Write;
+        let stdin = child
+            .stdin
+            .as_mut()
+            .ok_or_else(|| eyre::eyre!("solc standard-json stdin missing"))?;
+        stdin
+            .write_all(input.to_string().as_bytes())
+            .context("failed to write solc standard-json input")?;
+    }
+    let output = child
+        .wait_with_output()
+        .context("solc --standard-json did not finish")?;
+    if !output.status.success() {
+        return Err(eyre::eyre!(
+            "solc --standard-json failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    let compiled: serde_json::Value =
+        serde_json::from_slice(&output.stdout).context("solc standard-json is not JSON")?;
+    let Some(file_contracts) = compiled.get("contracts").and_then(|v| v.as_object()) else {
+        return Ok(());
+    };
+    for compiled_contract in contracts.iter_mut().filter(|c| c.decoded) {
+        for (_file, named) in file_contracts {
+            let Some(entry) = named.get(&compiled_contract.name) else {
+                continue;
+            };
+            let Some(refs) = entry
+                .pointer("/evm/deployedBytecode/immutableReferences")
+                .and_then(|v| v.as_object())
+            else {
+                continue;
+            };
+            let mut immutables = Vec::new();
+            for ranges in refs.values() {
+                for r in ranges.as_array().into_iter().flatten() {
+                    if let (Some(start), Some(length)) = (
+                        r.get("start").and_then(|v| v.as_u64()),
+                        r.get("length").and_then(|v| v.as_u64()),
+                    ) {
+                        immutables.push((start as usize, length as usize));
+                    }
+                }
+            }
+            compiled_contract.immutables = immutables;
+            break;
+        }
+    }
+    Ok(())
 }
 
 fn stack_address(stack: &[alloy::primitives::U256], from_top: usize) -> Address {

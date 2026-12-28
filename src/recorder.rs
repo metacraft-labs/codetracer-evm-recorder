@@ -373,6 +373,9 @@ pub struct EvmRecorder {
     writer: Box<dyn TraceWriter + Send>,
     type_names: Vec<String>,
     output_dir: PathBuf,
+    /// Program label passed to the writer: the recorded source path for
+    /// `record`, or the transaction identity for the on-chain route.
+    program: String,
     /// Paths already registered with their per-line byte-length tables
     /// via `register_path_with_line_lengths`.  Tracked so we only emit
     /// the Layout A `paths.dat` record once per source file (the first
@@ -469,6 +472,7 @@ impl EvmRecorder {
             writer,
             type_names: Vec::new(),
             output_dir: output_dir.to_path_buf(),
+            program: program.to_string(),
             paths_with_line_lengths: HashSet::new(),
             steps_without_artifacts: 0,
             steps_off_code: 0,
@@ -878,8 +882,9 @@ impl EvmRecorder {
                             }
 
                             // Use the next step's stack for value lookup (post-execution).
-                            let post_stack =
-                                struct_logs.get(i + 1).and_then(|next| next.stack.as_ref());
+                            // A depth change means the next log belongs to another frame
+                            // (return or revert), so keep this step's own stack.
+                            let post_stack = post_execution_stack(struct_logs, i, log.depth);
 
                             if let Some(concrete_stack) = post_stack {
                                 for var in &in_scope {
@@ -1367,21 +1372,23 @@ impl EvmRecorder {
             None => (&[][..], &[][..]),
         };
 
-        // Determine the main source path for TraceWriter::start.
-        let main_path = if !init_source_paths.is_empty() {
-            &*init_source_paths[0]
-        } else {
-            Path::new("<unknown>")
-        };
+        // Open on the recorded file when it is one of the compilation
+        // sources. solc's source 0 is whichever file sorted first, which is
+        // often an import (`Lib.sol` before `Main.sol`), not the file the
+        // user asked to record. The on-chain route labels the program with
+        // the transaction identity, so it still falls back to source 0.
+        let main_index = recorded_source_index(&self.program, init_source_paths);
+        let main_path = init_source_paths
+            .get(main_index)
+            .map(|p| p.as_path())
+            .unwrap_or_else(|| Path::new("<unknown>"));
         // M14: register the main source path with its per-line byte
         // counts BEFORE `TraceWriter::start` — see the matching
         // single-contract path in `record_from_structlog` for the
         // rationale (start() interns the path with empty line-lengths
         // and subsequent line-length registrations are silently
         // dropped).
-        if !init_source_paths.is_empty()
-            && let Some(src) = init_source_contents.first()
-        {
+        if let Some(src) = init_source_contents.get(main_index) {
             self.ensure_path_with_line_lengths(main_path, src.as_str());
         }
         TraceWriter::start(&mut *self.writer, main_path, Line(1));
@@ -1413,6 +1420,13 @@ impl EvmRecorder {
             is_delegate: false,
             delegate_proxy: None,
         }];
+        let storage_owner_of = |frame: Option<&FrameContext>| -> Address {
+            match frame {
+                Some(f) if f.is_delegate => f.delegate_proxy.unwrap_or(f.address),
+                Some(f) => f.address,
+                None => contract_address,
+            }
+        };
 
         // Helper closure: resolve current source info from registry given the
         // top-of-frame-stack entry.
@@ -1431,30 +1445,32 @@ impl EvmRecorder {
         // Parallel memory trackers, indexed identically to `stack_trackers`.
         let mut memory_trackers: Vec<MemoryTracker> = Vec::new();
 
-        // Storage variable carry-forward per call frame.  Each entry in the
-        // Vec corresponds to an EVM call depth (depth 1 = index 0).  When a
-        // new call frame is entered, a fresh map is pushed; when a frame is
-        // exited, its map is popped.
+        // Storage variable carry-forward per storage owner (address).
+        // Values survive a return to the caller: `x = 1; this.setX(5)` must
+        // still show 5 after the inner frame exits. A DELEGATECALL writes
+        // the caller's storage, so the owner is the proxy, not the callee.
         // A BTreeMap, not a HashMap: the set is re-emitted at every source-line
         // step, so its iteration order is the order variables are interned and
         // written. A HashMap's order is per process, and two runs over the same
         // replay wrote two different containers for it.
-        let mut storage_states: Vec<std::collections::BTreeMap<String, ValueRecord>> =
-            vec![std::collections::BTreeMap::new()];
+        let mut storage_states: std::collections::HashMap<
+            Address,
+            std::collections::BTreeMap<String, ValueRecord>,
+        > = std::collections::HashMap::new();
 
-        // Raw-slot index per call frame (mirror of `storage_states` but
-        // keyed by storage slot number) so we can assemble compound
+        // Raw-slot index per storage owner so we can assemble compound
         // `Sequence`/`Struct` snapshots after each SSTORE — see the
         // single-contract path for rationale.
-        let mut slot_values_per_frame: Vec<
+        let mut slot_values_by_owner: std::collections::HashMap<
+            Address,
             std::collections::HashMap<u64, alloy::primitives::U256>,
-        > = vec![std::collections::HashMap::new()];
+        > = std::collections::HashMap::new();
 
-        // Mapping slot resolver per frame (M11 category 2).  Mirrors
-        // the single-contract `mapping_slot_names` cache.
-        let mut mapping_slot_names_per_frame: Vec<
+        // Mapping slot resolver per storage owner (M11 category 2).
+        let mut mapping_slot_names_by_owner: std::collections::HashMap<
+            Address,
             std::collections::HashMap<alloy::primitives::U256, String>,
-        > = vec![std::collections::HashMap::new()];
+        > = std::collections::HashMap::new();
 
         for (i, log) in struct_logs.iter().enumerate() {
             let pc = log.pc as usize;
@@ -1569,16 +1585,9 @@ impl EvmRecorder {
                 while memory_trackers.len() < log.depth as usize {
                     memory_trackers.push(MemoryTracker::new());
                 }
-                // Fresh storage state for the new call frame.
-                while storage_states.len() < log.depth as usize {
-                    storage_states.push(std::collections::BTreeMap::new());
-                }
-                while slot_values_per_frame.len() < log.depth as usize {
-                    slot_values_per_frame.push(std::collections::HashMap::new());
-                }
-                while mapping_slot_names_per_frame.len() < log.depth as usize {
-                    mapping_slot_names_per_frame.push(std::collections::HashMap::new());
-                }
+                // Storage is kept per owner address, not per frame: a nested
+                // CALL starts with whatever that address already wrote, and a
+                // DELEGATECALL continues the caller's storage.
             } else if log.depth < prev_depth {
                 // Returning from an external call.  Mirror the single-contract
                 // path: a caught inner REVERT surfaces as RevertCaught, and
@@ -1620,19 +1629,41 @@ impl EvmRecorder {
                     TraceWriter::register_return(&mut *self.writer, ret_val);
                     stack_trackers.pop();
                     memory_trackers.pop();
-                    // Pop the exited frame's storage state (keep root frame).
-                    if storage_states.len() > 1 {
-                        storage_states.pop();
-                    }
-                    if slot_values_per_frame.len() > 1 {
-                        slot_values_per_frame.pop();
-                    }
-                    if mapping_slot_names_per_frame.len() > 1 {
-                        mapping_slot_names_per_frame.pop();
-                    }
                     call_tree.exit_call(i);
                     if frame_stack.len() > 1 {
                         frame_stack.pop();
+                    }
+                }
+                // CREATE / CREATE2 frames are keyed by initcode while the
+                // constructor runs; once the new address is known, move that
+                // constructor's storage onto the deployed address.
+                if depth_diff == 1
+                    && i > 0
+                    && let Some(prev_log) = struct_logs.get(i - 1)
+                    && matches!(prev_log.op.as_ref(), "CREATE" | "CREATE2")
+                {
+                    let created = log
+                        .stack
+                        .as_ref()
+                        .map(|s| stack_address_from_word(s, 1))
+                        .unwrap_or(Address::ZERO);
+                    let init_key = create_frame_address(Some(prev_log));
+                    if created != Address::ZERO && init_key != created {
+                        if let Some(state) = storage_states.remove(&init_key) {
+                            storage_states.entry(created).or_default().extend(state);
+                        }
+                        if let Some(slots) = slot_values_by_owner.remove(&init_key) {
+                            slot_values_by_owner
+                                .entry(created)
+                                .or_default()
+                                .extend(slots);
+                        }
+                        if let Some(names) = mapping_slot_names_by_owner.remove(&init_key) {
+                            mapping_slot_names_by_owner
+                                .entry(created)
+                                .or_default()
+                                .extend(names);
+                        }
                     }
                 }
                 // Reset prev_line after returning to the caller frame: the
@@ -1797,8 +1828,8 @@ impl EvmRecorder {
                     // frame on line transitions only; same-line column
                     // transitions share the prior step's variable state.
                     if line_changed {
-                        let ss_idx = (log.depth as usize).saturating_sub(1);
-                        if let Some(ss) = storage_states.get(ss_idx) {
+                        let owner = storage_owner_of(frame_stack.last());
+                        if let Some(ss) = storage_states.get(&owner) {
                             for (svar_name, svar_val) in ss {
                                 TraceWriter::register_variable_with_full_value(
                                     &mut *self.writer,
@@ -1836,8 +1867,9 @@ impl EvmRecorder {
 
                             // Use the next step's stack for value lookup
                             // (post-execution), matching `record_from_structlog`.
-                            let post_stack =
-                                struct_logs.get(i + 1).and_then(|next| next.stack.as_ref());
+                            // When the next log is another frame, that stack is
+                            // not this step's post-state.
+                            let post_stack = post_execution_stack(struct_logs, i, log.depth);
 
                             if let Some(concrete_stack) = post_stack {
                                 for var in &in_scope {
@@ -2029,25 +2061,18 @@ impl EvmRecorder {
                         let base_slot_u256 = alloy::primitives::U256::from_be_bytes(slot_bytes);
                         let derived_slot = keccak256_u256(input);
 
-                        let mn_idx = (log.depth as usize).saturating_sub(1);
-                        while mapping_slot_names_per_frame.len() <= mn_idx {
-                            mapping_slot_names_per_frame.push(std::collections::HashMap::new());
-                        }
+                        let owner = storage_owner_of(frame_stack.last());
+                        let names = mapping_slot_names_by_owner.entry(owner).or_default();
 
                         if let Ok(base_slot_u64) = u64::try_from(base_slot_u256)
                             && let Some((mapping_label, key_type_label)) =
                                 layout.mapping_at_base(base_slot_u64)
                         {
                             let key_repr = format_mapping_key(&key_type_label, &key_bytes);
-                            mapping_slot_names_per_frame[mn_idx]
-                                .insert(derived_slot, format!("{mapping_label}[{key_repr}]"));
-                        } else if let Some(parent_name) = mapping_slot_names_per_frame[mn_idx]
-                            .get(&base_slot_u256)
-                            .cloned()
-                        {
+                            names.insert(derived_slot, format!("{mapping_label}[{key_repr}]"));
+                        } else if let Some(parent_name) = names.get(&base_slot_u256).cloned() {
                             let key_repr = format_mapping_key("address", &key_bytes);
-                            mapping_slot_names_per_frame[mn_idx]
-                                .insert(derived_slot, format!("{parent_name}[{key_repr}]"));
+                            names.insert(derived_slot, format!("{parent_name}[{key_repr}]"));
                         }
                     }
                 }
@@ -2065,9 +2090,9 @@ impl EvmRecorder {
 
                 let slot_decimal = slot.to_string();
 
-                let mn_idx = (log.depth as usize).saturating_sub(1);
-                let mapped_name = mapping_slot_names_per_frame
-                    .get(mn_idx)
+                let owner = storage_owner_of(frame_stack.last());
+                let mapped_name = mapping_slot_names_by_owner
+                    .get(&owner)
                     .and_then(|m| m.get(&slot).cloned());
                 let var_name = cur_storage_layout
                     .and_then(|sl| sl.resolve_slot(&slot_decimal))
@@ -2103,22 +2128,21 @@ impl EvmRecorder {
                 let type_id =
                     TraceWriter::ensure_type_id(&mut *self.writer, TypeKind::Int, &type_name);
                 let val = value_record_for_local(value, &type_name, type_id);
-                // Cache for carry-forward to subsequent steps in this frame.
-                let ss_idx = (log.depth as usize).saturating_sub(1);
-                while storage_states.len() <= ss_idx {
-                    storage_states.push(std::collections::BTreeMap::new());
-                }
-                while slot_values_per_frame.len() <= ss_idx {
-                    slot_values_per_frame.push(std::collections::HashMap::new());
-                }
-                storage_states[ss_idx].insert(var_name.clone(), val.clone());
+                // Cache for carry-forward to subsequent steps of this owner.
+                storage_states
+                    .entry(owner)
+                    .or_default()
+                    .insert(var_name.clone(), val.clone());
                 TraceWriter::register_variable_with_full_value(&mut *self.writer, &var_name, val);
 
                 // --- Compound (Sequence / Struct) snapshot ---
                 if let (Ok(slot_u64), Some(layout)) =
                     (slot_decimal.parse::<u64>(), cur_storage_layout)
                 {
-                    slot_values_per_frame[ss_idx].insert(slot_u64, value);
+                    slot_values_by_owner
+                        .entry(owner)
+                        .or_default()
+                        .insert(slot_u64, value);
                     if let Some((parent, parent_ti, slot_count)) =
                         layout.containing_compound(slot_u64)
                     {
@@ -2130,9 +2154,12 @@ impl EvmRecorder {
                             parent_ti,
                             base_slot,
                             slot_count,
-                            &slot_values_per_frame[ss_idx],
+                            slot_values_by_owner.get(&owner).unwrap(),
                         ) {
-                            storage_states[ss_idx].insert(parent.label.clone(), compound.clone());
+                            storage_states
+                                .entry(owner)
+                                .or_default()
+                                .insert(parent.label.clone(), compound.clone());
                             TraceWriter::register_variable_with_full_value(
                                 &mut *self.writer,
                                 &parent.label,
@@ -2421,6 +2448,60 @@ pub fn create_frame_address(prev_log: Option<&StructLog>) -> Address {
         Some(init_code) => crate::onchain::initcode_address(&init_code),
         None => Address::ZERO,
     }
+}
+
+/// Stack word `from_top` (1 = top) as an address.
+fn stack_address_from_word(stack: &[alloy::primitives::U256], from_top: usize) -> Address {
+    stack
+        .get(stack.len().wrapping_sub(from_top))
+        .map(|v| {
+            let bytes = v.to_be_bytes::<32>();
+            Address::from_slice(&bytes[12..])
+        })
+        .unwrap_or(Address::ZERO)
+}
+
+/// Post-execution stack for local-variable lookup.
+///
+/// The next log's stack is the state after this opcode, but only while
+/// execution stays in the same frame. After a RETURN or REVERT the next
+/// log belongs to the caller, and reading it attributes the caller's
+/// stack values to the callee's last step.
+fn post_execution_stack(
+    struct_logs: &[StructLog],
+    index: usize,
+    depth: u64,
+) -> Option<&[alloy::primitives::U256]> {
+    match struct_logs.get(index + 1) {
+        Some(next) if next.depth == depth => next.stack.as_deref(),
+        Some(_) => struct_logs.get(index).and_then(|cur| cur.stack.as_deref()),
+        None => struct_logs.get(index).and_then(|cur| cur.stack.as_deref()),
+    }
+}
+
+/// Index of the recorded source in solc order, or 0 when the program
+/// label is not one of those files (the on-chain route).
+fn recorded_source_index(program: &str, source_paths: &[PathBuf]) -> usize {
+    if source_paths.is_empty() {
+        return 0;
+    }
+    let program_path = Path::new(program);
+    source_paths
+        .iter()
+        .position(|p| {
+            p == program_path
+                || p.ends_with(program_path)
+                || program_path.ends_with(p)
+                || p.file_name() == program_path.file_name()
+                    && program_path.components().count() == 1
+        })
+        .or_else(|| {
+            let canon_program = program_path.canonicalize().ok()?;
+            source_paths
+                .iter()
+                .position(|p| p.canonicalize().ok().as_ref() == Some(&canon_program))
+        })
+        .unwrap_or(0)
 }
 
 /// Detect a CALL / STATICCALL / DELEGATECALL targeting one of the EVM

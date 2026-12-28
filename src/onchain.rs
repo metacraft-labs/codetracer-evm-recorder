@@ -1244,20 +1244,20 @@ async fn resolve_source_for_address<P: Provider>(
 /// How a recompile compares with the code deployed at the address it was
 /// compiled for.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct RecompileComparison {
+pub(crate) struct RecompileComparison {
     /// Bytes of common prefix between the recompile (without its metadata
     /// section) and the deployed code, with the deployed code's immutable
     /// values masked.
-    prefix_match: usize,
+    pub(crate) prefix_match: usize,
     /// Whether the recompile's artifacts (source map, AST, storage layout)
     /// describe the deployed code, so the address may be mapped with them.
-    describes_deployed: bool,
+    pub(crate) describes_deployed: bool,
     /// Whether the match is full rather than partial (see
     /// [`compare_recompile`]). False when `describes_deployed` is.
-    full: bool,
+    pub(crate) full: bool,
     /// Why the recompile does not describe the deployed code. `None` exactly
     /// when `describes_deployed` is true.
-    mismatch: Option<String>,
+    pub(crate) mismatch: Option<String>,
 }
 
 /// The deployed code with the bytes of every immutable range set to zero.
@@ -1411,7 +1411,18 @@ fn check_immutable_ranges(
 /// be zero inside every range. So every byte of the deployed code is
 /// compared with the recompile, is inside a checked range, or, in a partial
 /// match only, is inside the value of a hash key of the metadata map.
-fn compare_recompile(
+/// Whether `deployed` is the recompile after masking immutable values.
+/// Shared with `record`, which matches a pre-deployed contract the same way.
+pub fn deployed_code_matches_recompile(
+    recompiled: &[u8],
+    recompiled_metadata: &[u8],
+    deployed: &[u8],
+    immutables: &[(usize, usize)],
+) -> bool {
+    compare_recompile(recompiled, recompiled_metadata, deployed, immutables).describes_deployed
+}
+
+pub(crate) fn compare_recompile(
     recompiled: &[u8],
     recompiled_metadata: &[u8],
     deployed: &[u8],
