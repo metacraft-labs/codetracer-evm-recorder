@@ -1047,3 +1047,255 @@ contract Beta {
         "--contract Beta must deploy Beta; got:\n{stderr}"
     );
 }
+
+/// A contract and an imported interface can share a bare name. Kind lookup
+/// must use file and name together, or the later AST entry hides the
+/// deployable contract and `record` reports that there is nothing to deploy.
+#[test]
+fn test_imported_interface_with_same_name_does_not_hide_contract() {
+    assert!(has_solc(), "solc required on PATH");
+    assert!(has_anvil(), "anvil required on PATH");
+
+    let tmp_dir = tempfile::tempdir().expect("tempdir");
+    write_temp_sol(
+        tmp_dir.path(),
+        "ZSame.sol",
+        r#"
+pragma solidity ^0.8.0;
+interface Same {
+    function run() external returns (uint256);
+}
+"#,
+    );
+    let source = write_temp_sol(
+        tmp_dir.path(),
+        "ASame.sol",
+        r#"
+pragma solidity ^0.8.0;
+import {Same as ISame} from "./ZSame.sol";
+contract Same {
+    function run() public pure returns (uint256) { return 1; }
+}
+"#,
+    );
+    let out_dir = tmp_dir.path().join("same-name-import");
+    let output = run_record(&source, &out_dir, &[]);
+    assert!(
+        output.status.success(),
+        "contract Same must stay deployable when an imported interface is also named Same; {}",
+        combined_output(&output)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Deployed Same"),
+        "must deploy the contract Same, not skip it as an interface; got:\n{stderr}"
+    );
+    assert!(
+        !ct_files_in(&out_dir).is_empty(),
+        "recording Same must write a .ct container"
+    );
+}
+
+/// Two files can declare the same contract name. `--contract Shared` is
+/// then ambiguous and must list `file:Name` candidates. A unique bare name
+/// still works, and `--contract file:Name` selects one of the duplicates.
+#[test]
+fn test_duplicate_contract_name_requires_file_qualified_selection() {
+    assert!(has_solc(), "solc required on PATH");
+    assert!(has_anvil(), "anvil required on PATH");
+
+    let tmp_dir = tempfile::tempdir().expect("tempdir");
+    write_temp_sol(
+        tmp_dir.path(),
+        "SharedA.sol",
+        r#"
+pragma solidity ^0.8.0;
+contract Shared {
+    function run() public pure returns (uint256) { return 1; }
+}
+"#,
+    );
+    write_temp_sol(
+        tmp_dir.path(),
+        "SharedB.sol",
+        r#"
+pragma solidity ^0.8.0;
+contract Shared {
+    function run() public pure returns (uint256) { return 2; }
+}
+"#,
+    );
+    let source = write_temp_sol(
+        tmp_dir.path(),
+        "UseShared.sol",
+        r#"
+pragma solidity ^0.8.0;
+import "./SharedA.sol";
+import {Shared as SharedFromB} from "./SharedB.sol";
+contract UseShared {
+    function run() public pure returns (uint256) { return 0; }
+}
+"#,
+    );
+
+    let ambiguous_dir = tmp_dir.path().join("shared-ambiguous");
+    let ambiguous = run_record(&source, &ambiguous_dir, &["--contract", "Shared"]);
+    assert!(
+        !ambiguous.status.success(),
+        "--contract Shared must fail when two files declare Shared; {}",
+        combined_output(&ambiguous)
+    );
+    let stderr = String::from_utf8_lossy(&ambiguous.stderr);
+    assert!(
+        stderr.contains("SharedA.sol:Shared") && stderr.contains("SharedB.sol:Shared"),
+        "error must list candidates as file:Name; got:\n{stderr}"
+    );
+    assert!(
+        ct_files_in(&ambiguous_dir).is_empty(),
+        "ambiguous --contract Shared must not write a recording"
+    );
+
+    let qualified_dir = tmp_dir.path().join("shared-qualified");
+    let qualified = run_record(
+        &source,
+        &qualified_dir,
+        &["--contract", "SharedB.sol:Shared"],
+    );
+    assert!(
+        qualified.status.success(),
+        "--contract SharedB.sol:Shared should deploy that contract; {}",
+        combined_output(&qualified)
+    );
+    let qualified_err = String::from_utf8_lossy(&qualified.stderr);
+    assert!(
+        qualified_err.contains("Deployed Shared"),
+        "--contract SharedB.sol:Shared must deploy Shared; got:\n{qualified_err}"
+    );
+
+    let unique_dir = tmp_dir.path().join("shared-unique");
+    let unique = run_record(&source, &unique_dir, &["--contract", "UseShared"]);
+    assert!(
+        unique.status.success(),
+        "a unique --contract name must keep working; {}",
+        combined_output(&unique)
+    );
+    let unique_err = String::from_utf8_lossy(&unique.stderr);
+    assert!(
+        unique_err.contains("Deployed UseShared"),
+        "unique --contract UseShared must deploy UseShared; got:\n{unique_err}"
+    );
+}
+
+/// Default arguments must inspect types without building values. An empty
+/// outer array of a huge fixed inner array must not allocate that inner
+/// array. A fixed array that is actually needed must fail with a limit
+/// error instead of trying to materialise it.
+///
+/// solc rejects `uint256[1000000000]` as too large for calldata, so the
+/// fixture uses `uint256[100000000]`, which is still large enough that
+/// building the default value is not viable.
+#[test]
+fn test_huge_fixed_array_default_checks_types_without_building() {
+    assert!(has_solc(), "solc required on PATH");
+    assert!(has_anvil(), "anvil required on PATH");
+
+    let tmp_dir = tempfile::tempdir().expect("tempdir");
+    let source = write_temp_sol(
+        tmp_dir.path(),
+        "HugeArray.sol",
+        r#"
+pragma solidity ^0.8.0;
+contract HugeArray {
+    function takeEmpty(uint256[100000000][] calldata xs) public pure returns (uint256) {
+        return xs.length;
+    }
+    function takeFixed(uint256[100000000] calldata xs) public pure returns (uint256) {
+        return xs[0];
+    }
+}
+"#,
+    );
+
+    let empty_dir = tmp_dir.path().join("huge-empty");
+    let empty = run_record_with_timeout(
+        &source,
+        &empty_dir,
+        &["--function", "takeEmpty"],
+        std::time::Duration::from_secs(20),
+    );
+    assert!(
+        empty.status.success(),
+        "empty uint256[100000000][] must encode without building the inner fixed array; {}",
+        combined_output(&empty)
+    );
+    let empty_err = String::from_utf8_lossy(&empty.stderr);
+    assert!(
+        empty_err.contains("status=ok"),
+        "takeEmpty with the default empty array must succeed; got:\n{empty_err}"
+    );
+    assert!(
+        !ct_files_in(&empty_dir).is_empty(),
+        "takeEmpty must write a .ct container"
+    );
+
+    let fixed_dir = tmp_dir.path().join("huge-fixed");
+    let fixed = run_record_with_timeout(
+        &source,
+        &fixed_dir,
+        &["--function", "takeFixed"],
+        std::time::Duration::from_secs(20),
+    );
+    assert!(
+        !fixed.status.success(),
+        "a needed uint256[100000000] default must fail with a limit error; {}",
+        combined_output(&fixed)
+    );
+    let fixed_err = String::from_utf8_lossy(&fixed.stderr);
+    assert!(
+        fixed_err.contains("limit")
+            || fixed_err.contains("too large")
+            || fixed_err.contains("exceed"),
+        "error must say the fixed array exceeds the default-value limit; got:\n{fixed_err}"
+    );
+    assert!(
+        ct_files_in(&fixed_dir).is_empty(),
+        "a refused huge fixed array must not write a recording"
+    );
+}
+
+fn run_record_with_timeout(
+    source: &Path,
+    out_dir: &Path,
+    extra: &[&str],
+    timeout: std::time::Duration,
+) -> std::process::Output {
+    let mut cmd = Command::new(recorder_bin());
+    cmd.args(["record"])
+        .arg(source)
+        .args(["--out-dir"])
+        .arg(out_dir)
+        .env_remove("CODETRACER_EVM_RECORDER_DISABLED")
+        .env_remove("CODETRACER_EVM_RECORDER_OUT_DIR")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    cmd.args(extra);
+    let mut child = cmd.spawn().expect("failed to spawn recorder");
+    let start = std::time::Instant::now();
+    loop {
+        if child.try_wait().expect("wait recorder").is_some() {
+            return child.wait_with_output().expect("collect recorder output");
+        }
+        if start.elapsed() > timeout {
+            let _ = child.kill();
+            let output = child
+                .wait_with_output()
+                .expect("collect timed-out recorder output");
+            panic!(
+                "recorder exceeded {:?}; {}",
+                timeout,
+                combined_output(&output)
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
