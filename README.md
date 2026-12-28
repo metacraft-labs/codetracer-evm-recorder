@@ -29,7 +29,7 @@ cargo build
 Record a trace from a Solidity source file:
 
 ```bash
-codetracer-evm-recorder record <solidity-file> --out-dir <dir> [--function <name|signature>] [--contract <name>]
+codetracer-evm-recorder record <solidity-file> --out-dir <dir> [--function <name|signature>] [--contract <name|file:Name>]
 # Produces a CTFS .ct bundle in <dir>.
 # --function selects the entry point to trace. Pass a bare name (`compute`)
 # or a full signature (`pick(uint256)`) to choose an overload. When omitted,
@@ -39,7 +39,9 @@ codetracer-evm-recorder record <solidity-file> --out-dir <dir> [--function <name
 # --contract selects which deployable contract to record when the source
 # file contains more than one. Interfaces, libraries, and abstract
 # contracts are not deployable. When omitted, the recorder uses the
-# contract named like the file, or the only deployable contract.
+# contract named like the file, or the only deployable contract. A unique
+# bare name still works; when two files declare the same name, pass
+# `--contract file:Name`.
 ```
 
 Replay an on-chain transaction:

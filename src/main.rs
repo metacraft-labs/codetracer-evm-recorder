@@ -16,7 +16,7 @@
 //! codetracer-evm-recorder record <solidity-file> \
 //!     --out-dir <output-dir> \
 //!     [--function <name|signature>] \
-//!     [--contract <name>]
+//!     [--contract <name|file:Name>]
 //!
 //! codetracer-evm-recorder trace-onchain <tx-hash> \
 //!     --rpc-url <archive-endpoint> \
@@ -292,8 +292,10 @@ struct RecordArgs {
     /// the source-file stem. If no contract has that name and exactly one
     /// deployable contract is present, that contract is used. Interfaces,
     /// libraries, and abstract contracts are not deployable. When several
-    /// deployable contracts remain, `--contract` is required.
-    #[arg(long, value_name = "NAME")]
+    /// deployable contracts remain, `--contract` is required. A unique
+    /// bare name is accepted; when two files declare the same name, pass
+    /// `file:Name`.
+    #[arg(long, value_name = "NAME|FILE:NAME")]
     contract: Option<String>,
 
     /// Function to call: a bare name (`pick`) or a full signature
@@ -1402,10 +1404,10 @@ fn build_call_signature_and_args(
                 ty
             )
         })?;
-        let value = default_sol_value(&parsed).ok_or_else(|| {
+        let value = default_sol_value(&parsed).map_err(|e| {
             eyre::eyre!(
                 "function `{}` parameter #{} has type `{}` for which the CLI \
-                 cannot synthesise a default value; pass a parameterless \
+                 cannot synthesise a default value ({e}); pass a parameterless \
                  wrapper as the entry-point",
                 function_name,
                 idx,
@@ -1597,36 +1599,65 @@ fn parse_value_wei(s: &str) -> Result<alloy::primitives::U256> {
     }
 }
 
+/// Largest fixed-array length whose default value is materialised.
+/// Larger arrays are refused with a limit error instead of being allocated.
+const MAX_DEFAULT_FIXED_ARRAY_LEN: usize = 256;
+
 /// Default ABI value for types the CLI can synthesise.
 ///
 /// Scalars keep the historical defaults: `uint*` / `int*` use `7`, `bool`
 /// is false, `address` is the zero address, and `bytesN` is zero.
-/// Dynamic arrays default to empty; fixed arrays default to `N` copies of
-/// the element default. Returns `None` for any other type so the caller
-/// surfaces a precise diagnostic.
-fn default_sol_value(ty: &alloy::dyn_abi::DynSolType) -> Option<alloy::dyn_abi::DynSolValue> {
+/// Dynamic arrays default to empty after a type-only check of the element
+/// type; fixed arrays default to `N` copies of the element default when
+/// `N` is within [`MAX_DEFAULT_FIXED_ARRAY_LEN`].
+fn default_sol_value(ty: &alloy::dyn_abi::DynSolType) -> Result<alloy::dyn_abi::DynSolValue> {
     use alloy::dyn_abi::{DynSolType, DynSolValue};
     match ty {
-        DynSolType::Bool => Some(DynSolValue::Bool(false)),
-        DynSolType::Uint(bits) => Some(DynSolValue::Uint(alloy::primitives::U256::from(7), *bits)),
+        DynSolType::Bool => Ok(DynSolValue::Bool(false)),
+        DynSolType::Uint(bits) => Ok(DynSolValue::Uint(alloy::primitives::U256::from(7), *bits)),
         DynSolType::Int(bits) => {
-            let value = alloy::primitives::I256::try_from(7i64).ok()?;
-            Some(DynSolValue::Int(value, *bits))
+            let value = alloy::primitives::I256::try_from(7i64)
+                .map_err(|e| eyre::eyre!("cannot build default int value: {e}"))?;
+            Ok(DynSolValue::Int(value, *bits))
         }
-        DynSolType::Address => Some(DynSolValue::Address(alloy::primitives::Address::ZERO)),
-        DynSolType::FixedBytes(size) => Some(DynSolValue::FixedBytes(
+        DynSolType::Address => Ok(DynSolValue::Address(alloy::primitives::Address::ZERO)),
+        DynSolType::FixedBytes(size) => Ok(DynSolValue::FixedBytes(
             alloy::primitives::B256::ZERO,
             *size,
         )),
         DynSolType::Array(inner) => {
-            default_sol_value(inner)?;
-            Some(DynSolValue::Array(Vec::new()))
+            default_type_supported(inner)?;
+            Ok(DynSolValue::Array(Vec::new()))
         }
         DynSolType::FixedArray(inner, len) => {
+            if *len > MAX_DEFAULT_FIXED_ARRAY_LEN {
+                return Err(eyre::eyre!(
+                    "fixed array length {len} exceeds the default-value limit of {MAX_DEFAULT_FIXED_ARRAY_LEN}"
+                ));
+            }
             let element = default_sol_value(inner)?;
-            Some(DynSolValue::FixedArray(vec![element; *len]))
+            Ok(DynSolValue::FixedArray(vec![element; *len]))
         }
-        _ => None,
+        other => Err(eyre::eyre!("unsupported type `{other}`")),
+    }
+}
+
+/// Check that a type can receive a default without building its value.
+///
+/// Dynamic arrays only need the element type to be supported: the default
+/// is empty, so a huge inner fixed array is never allocated.
+fn default_type_supported(ty: &alloy::dyn_abi::DynSolType) -> Result<()> {
+    use alloy::dyn_abi::DynSolType;
+    match ty {
+        DynSolType::Bool
+        | DynSolType::Uint(_)
+        | DynSolType::Int(_)
+        | DynSolType::Address
+        | DynSolType::FixedBytes(_) => Ok(()),
+        DynSolType::Array(inner) | DynSolType::FixedArray(inner, _) => {
+            default_type_supported(inner)
+        }
+        other => Err(eyre::eyre!("unsupported type `{other}`")),
     }
 }
 
@@ -1650,23 +1681,34 @@ fn select_contract<'a>(
     deployable.sort_by(|a, b| contract_name_of(a.0).cmp(contract_name_of(b.0)));
 
     if let Some(name) = requested.map(str::trim).filter(|s| !s.is_empty()) {
-        if let Some(found) = contracts
+        let matches: Vec<(&String, &serde_json::Value)> = contracts
             .iter()
-            .find(|(key, _)| contract_name_of(key) == name)
-        {
-            if contract_is_deployable(found.0, found.1, &kinds) {
-                return Ok(found);
+            .filter(|(key, _)| contract_matches_request(key, name))
+            .collect();
+        match matches.as_slice() {
+            [found] => {
+                if contract_is_deployable(found.0, found.1, &kinds) {
+                    return Ok(*found);
+                }
+                return Err(eyre::eyre!(
+                    "contract `{name}` is not deployable (interfaces, libraries, \
+                     and abstract contracts cannot be recorded); deployable contracts: {}",
+                    list_contract_names(&deployable)
+                ));
             }
-            return Err(eyre::eyre!(
-                "contract `{name}` is not deployable (interfaces, libraries, \
-                 and abstract contracts cannot be recorded); deployable contracts: {}",
-                list_contract_names(&deployable)
-            ));
+            [] => {
+                return Err(eyre::eyre!(
+                    "unknown contract `{name}`; deployable contracts: {}",
+                    list_contract_names(&deployable)
+                ));
+            }
+            many => {
+                return Err(eyre::eyre!(
+                    "contract `{name}` is ambiguous; matching contracts: {}",
+                    list_contract_names(many)
+                ));
+            }
         }
-        return Err(eyre::eyre!(
-            "unknown contract `{name}`; deployable contracts: {}",
-            list_contract_names(&deployable)
-        ));
     }
 
     if let Some(found) = deployable
@@ -1695,10 +1737,36 @@ fn contract_name_of(key: &str) -> &str {
     key.split(':').next_back().unwrap_or(key)
 }
 
+fn contract_file_of(key: &str) -> &str {
+    key.rsplit_once(':').map(|(file, _)| file).unwrap_or(key)
+}
+
+/// `file:Name` label used in diagnostics and in `--contract file:Name`.
+fn contract_label(key: &str) -> String {
+    let file = contract_file_of(key);
+    let name = contract_name_of(key);
+    let base = Path::new(file)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(file);
+    format!("{base}:{name}")
+}
+
+fn contract_matches_request(key: &str, requested: &str) -> bool {
+    if requested.contains(':') {
+        key == requested
+            || key.ends_with(&format!("/{requested}"))
+            || key.ends_with(&format!("\\{requested}"))
+            || contract_label(key) == requested
+    } else {
+        contract_name_of(key) == requested
+    }
+}
+
 fn list_contract_names(contracts: &[(&String, &serde_json::Value)]) -> String {
     contracts
         .iter()
-        .map(|(key, _)| contract_name_of(key).to_string())
+        .map(|(key, _)| contract_label(key))
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -1708,8 +1776,7 @@ fn contract_is_deployable(
     json: &serde_json::Value,
     kinds: &std::collections::HashMap<String, ContractKind>,
 ) -> bool {
-    let name = contract_name_of(key);
-    if let Some(kind) = kinds.get(name)
+    if let Some(kind) = kinds.get(key)
         && (kind.abstract_contract || kind.kind != "contract")
     {
         return false;
@@ -1732,7 +1799,7 @@ fn contract_kinds_from_ast(
     let Some(sources) = compiled.get("sources").and_then(|v| v.as_object()) else {
         return kinds;
     };
-    for source in sources.values() {
+    for (file, source) in sources {
         let Some(nodes) = source
             .get("AST")
             .and_then(|ast| ast.get("nodes"))
@@ -1748,7 +1815,7 @@ fn contract_kinds_from_ast(
                 continue;
             };
             kinds.insert(
-                name.to_string(),
+                format!("{file}:{name}"),
                 ContractKind {
                     kind: node
                         .get("contractKind")
