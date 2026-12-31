@@ -238,7 +238,11 @@ fn test_evm_local_vars_simple() {
         }
     }"#;
 
-    let ast = SolidityAst::from_combined_json(ast_json).unwrap();
+    let ast = SolidityAst::from_combined_json(
+        ast_json,
+        codetracer_evm_recorder::locals::CompilerSettings::InMetadata,
+    )
+    .unwrap();
     assert_eq!(ast.functions.len(), 1, "should have one function");
 
     let func = &ast.functions[0];
@@ -365,7 +369,11 @@ fn test_ast_function_with_params_scope() {
         }
     }"#;
 
-    let ast = SolidityAst::from_combined_json(ast_json).unwrap();
+    let ast = SolidityAst::from_combined_json(
+        ast_json,
+        codetracer_evm_recorder::locals::CompilerSettings::InMetadata,
+    )
+    .unwrap();
     let func = &ast.functions[0];
 
     assert_eq!(func.parameters.len(), 2);

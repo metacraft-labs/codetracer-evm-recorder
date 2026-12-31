@@ -47,9 +47,11 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use alloy::primitives::Address;
+use eyre::WrapErr;
 use serde::Deserialize;
 
 use crate::contract_registry::ContractArtifacts;
+use crate::locals::CompilerSettings;
 use crate::solidity_ast::SolidityAst;
 use crate::source_map::{SourceMap, build_pc_to_instruction_index};
 use crate::storage_layout::StorageLayout;
@@ -460,6 +462,13 @@ pub fn is_metadata_hash_key(key: &str) -> bool {
     METADATA_HASH_KEYS.contains(&key)
 }
 
+/// Whether the metadata section of `code` has a hash of the sources. solc
+/// leaves it out with `bytecodeHash: none` and `appendCBOR: false`.
+pub fn has_metadata_hash(code: &[u8]) -> bool {
+    metadata_section_entries(&code[strip_cbor_metadata_len(code)..])
+        .is_some_and(|entries| entries.iter().any(|e| is_metadata_hash_key(e.shape.key)))
+}
+
 /// The shape of the map in `section`, or `None` when `section` is not a metadata section that
 /// [`is_strict_metadata_section`] accepts: the map's entries in the order they are written,
 /// each with its key, the type of its value and the length of its value. Two maps with the
@@ -498,8 +507,8 @@ fn decode_metadata_map(bytes: &[u8]) -> Option<Vec<MetadataEntry<'_>>> {
     }
     let mut decoded: Vec<MetadataEntry<'_>> = Vec::new();
     for _ in 0..entries {
-        // Every iteration consumes at least one byte or fails, so a huge declared count ends
-        // at the end of `bytes`.
+        // Every iteration consumes at least one byte or fails, so the loop ends at the
+        // latest where `bytes` does.
         let (major, len) = reader.head()?;
         if major != 3 {
             return None;
@@ -756,6 +765,140 @@ pub struct SourcifyRecompile {
     pub metadata_section: Vec<u8>,
 }
 
+/// Turn the `settings` of a contract's metadata into those of a standard-JSON input:
+/// `compilationTarget` goes, and libraries, which the metadata spells `"file:Lib": "0x…"`,
+/// are nested by file.
+pub(crate) fn nest_metadata_settings(settings: &mut serde_json::Value) {
+    let Some(obj) = settings.as_object_mut() else {
+        return;
+    };
+    obj.remove("compilationTarget");
+    if let Some(libs) = obj.remove("libraries").and_then(|v| v.as_object().cloned()) {
+        let mut nested = serde_json::Map::new();
+        for (key, addr) in libs {
+            let (file, lib) = key.rsplit_once(':').unwrap_or(("", key.as_str()));
+            let slot = nested
+                .entry(file.to_string())
+                .or_insert_with(|| serde_json::json!({}));
+            if let Some(m) = slot.as_object_mut() {
+                m.insert(lib.to_string(), addr);
+            }
+        }
+        obj.insert("libraries".into(), serde_json::Value::Object(nested));
+    }
+}
+
+/// Run `solc --standard-json` with `extra_args` on `input` and parse what it wrote.
+pub(crate) fn run_standard_json(
+    solc_cmd: &str,
+    extra_args: &[std::ffi::OsString],
+    input: &serde_json::Value,
+) -> eyre::Result<serde_json::Value> {
+    use std::io::Write;
+    let mut child = Command::new(solc_cmd)
+        .arg("--standard-json")
+        .args(extra_args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| eyre::eyre!("failed to run solc ({solc_cmd}): {e}"))?;
+    // A solc that refuses its arguments exits without reading its input. Its
+    // own message, read below, says more than the broken pipe.
+    let written = child
+        .stdin
+        .take()
+        .ok_or_else(|| eyre::eyre!("solc's stdin was not captured"))?
+        .write_all(input.to_string().as_bytes());
+    let output = child
+        .wait_with_output()
+        .map_err(|e| eyre::eyre!("solc ({solc_cmd}) did not finish: {e}"))?;
+    serde_json::from_slice(&output.stdout).map_err(|e| {
+        let written = written.err().map(|w| format!("; its input: {w}"));
+        eyre::eyre!(
+            "solc ({solc_cmd}) wrote no JSON ({e}{}); stderr: {}",
+            written.unwrap_or_default(),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    })
+}
+
+/// The messages of a standard-JSON output that are errors.
+pub(crate) fn standard_json_errors(out: &serde_json::Value) -> Vec<String> {
+    out.get("errors")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter(|e| e.get("severity").and_then(|s| s.as_str()) == Some("error"))
+        .map(|e| {
+            e.get("formattedMessage")
+                .or_else(|| e.get("message"))
+                .and_then(|m| m.as_str())
+                .unwrap_or("(no message)")
+                .trim()
+                .to_string()
+        })
+        .collect()
+}
+
+/// The immutable ranges `(start, length)` of one contract of a standard-JSON output.
+pub(crate) fn immutable_ranges(contract: &serde_json::Value) -> Vec<(usize, usize)> {
+    byte_ranges(contract.pointer("/evm/deployedBytecode/immutableReferences"))
+}
+
+/// The `{"start": …, "length": …}` ranges in an object of lists of them.
+pub(crate) fn byte_ranges(references: Option<&serde_json::Value>) -> Vec<(usize, usize)> {
+    references
+        .and_then(|v| v.as_object())
+        .into_iter()
+        .flat_map(|refs| refs.values())
+        .flat_map(|ranges| ranges.as_array().into_iter().flatten())
+        .filter_map(|r| {
+            let start = r.get("start").and_then(|v| v.as_u64())?;
+            let length = r.get("length").and_then(|v| v.as_u64())?;
+            Some((start as usize, length as usize))
+        })
+        .collect()
+}
+
+/// The source names of a standard-JSON output, in the order of solc's source ids.
+pub(crate) fn source_names_by_id(out: &serde_json::Value) -> eyre::Result<Vec<String>> {
+    let mut by_id: Vec<(u64, String)> = out
+        .get("sources")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| eyre::eyre!("solc output is missing the 'sources' object"))?
+        .iter()
+        .filter_map(|(path, s)| {
+            s.get("id")
+                .and_then(|v| v.as_u64())
+                .map(|id| (id, path.clone()))
+        })
+        .collect();
+    by_id.sort();
+    Ok(by_id.into_iter().map(|(_, path)| path).collect())
+}
+
+/// The AST of a standard-JSON output. The settings of the `input` that gave it
+/// go with it: they decide whether locals can be read.
+pub(crate) fn solidity_ast_of(
+    out: &serde_json::Value,
+    input: &serde_json::Value,
+) -> Option<SolidityAst> {
+    // The shape `SolidityAst::from_combined_json` reads: `sources.<path>.AST`.
+    let mut ast_sources = serde_json::Map::new();
+    for (path, s) in out.get("sources")?.as_object()? {
+        if let Some(ast) = s.get("ast").or_else(|| s.get("legacyAST")) {
+            ast_sources.insert(path.clone(), serde_json::json!({ "AST": ast }));
+        }
+    }
+    if ast_sources.is_empty() {
+        return None;
+    }
+    let document = serde_json::json!({ "sources": ast_sources }).to_string();
+    let settings = CompilerSettings::Input(&input["settings"]);
+    SolidityAst::from_combined_json(&document, settings).ok()
+}
+
 /// [`compile_sourcify_bundle`], plus the immutable ranges and the metadata section of the
 /// runtime code (see [`SourcifyRecompile`]).
 pub fn compile_sourcify_bundle_with_immutables(
@@ -828,22 +971,8 @@ pub fn compile_sourcify_bundle_with_immutables(
         .and_then(|v| v.as_object())
         .and_then(|m| m.iter().next())
         .map(|(file, name)| (file.clone(), name.as_str().unwrap_or_default().to_string()));
+    nest_metadata_settings(&mut input_settings);
     if let Some(obj) = input_settings.as_object_mut() {
-        obj.remove("compilationTarget");
-        // The metadata spells libraries `"file:Lib": "0x…"`; standard JSON nests them by file.
-        if let Some(libs) = obj.remove("libraries").and_then(|v| v.as_object().cloned()) {
-            let mut nested = serde_json::Map::new();
-            for (key, addr) in libs {
-                let (file, lib) = key.rsplit_once(':').unwrap_or(("", key.as_str()));
-                let slot = nested
-                    .entry(file.to_string())
-                    .or_insert_with(|| serde_json::json!({}));
-                if let Some(m) = slot.as_object_mut() {
-                    m.insert(lib.to_string(), addr);
-                }
-            }
-            obj.insert("libraries".into(), serde_json::Value::Object(nested));
-        }
         let mut per_contract = vec![
             "evm.deployedBytecode.object",
             "evm.deployedBytecode.sourceMap",
@@ -870,55 +999,9 @@ pub fn compile_sourcify_bundle_with_immutables(
     });
 
     // ---- 3. solc ---------------------------------------------------------------------------
-    let mut child = Command::new(solc_cmd)
-        .arg("--standard-json")
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| {
-            eyre::eyre!(
-                "failed to run solc ({solc_cmd}) for Sourcify-recompile (version {}): {e}",
-                settings.solc_version
-            )
-        })?;
-    {
-        use std::io::Write;
-        let mut stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| eyre::eyre!("solc's stdin was not captured"))?;
-        stdin
-            .write_all(input.to_string().as_bytes())
-            .map_err(|e| eyre::eyre!("failed to write solc's standard-json input: {e}"))?;
-    }
-    let output = child
-        .wait_with_output()
-        .map_err(|e| eyre::eyre!("solc ({solc_cmd}) did not finish: {e}"))?;
-    let out: serde_json::Value = serde_json::from_slice(&output.stdout).map_err(|e| {
-        eyre::eyre!(
-            "solc Sourcify-recompile (version {}) wrote no JSON ({e}); stderr: {}",
-            settings.solc_version,
-            String::from_utf8_lossy(&output.stderr)
-        )
-    })?;
-    let errors: Vec<String> = out
-        .get("errors")
-        .and_then(|v| v.as_array())
-        .map(|a| {
-            a.iter()
-                .filter(|e| e.get("severity").and_then(|s| s.as_str()) == Some("error"))
-                .map(|e| {
-                    e.get("formattedMessage")
-                        .or_else(|| e.get("message"))
-                        .and_then(|m| m.as_str())
-                        .unwrap_or("(no message)")
-                        .trim()
-                        .to_string()
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let out = run_standard_json(solc_cmd, &[], &input)
+        .wrap_err_with(|| format!("Sourcify-recompile (version {})", settings.solc_version))?;
+    let errors = standard_json_errors(&out);
     if !errors.is_empty() {
         return Err(eyre::eyre!(
             "solc Sourcify-recompile failed (version {}): {}",
@@ -980,43 +1063,20 @@ pub fn compile_sourcify_bundle_with_immutables(
     }
     let source_map = SourceMap::parse(source_map_raw);
     let pc_to_idx = build_pc_to_instruction_index(&runtime_bytecode);
-    let storage_layout: Option<StorageLayout> = contract
+    let mut storage_layout: Option<StorageLayout> = contract
         .get("storageLayout")
         .filter(|v| v.as_object().is_some_and(|o| !o.is_empty()))
         .and_then(|v| serde_json::from_value(v.clone()).ok());
-    let mut immutables = Vec::new();
-    if let Some(refs) = contract
-        .pointer("/evm/deployedBytecode/immutableReferences")
-        .and_then(|v| v.as_object())
-    {
-        for ranges in refs.values() {
-            for r in ranges.as_array().into_iter().flatten() {
-                let start = r.get("start").and_then(|v| v.as_u64());
-                let length = r.get("length").and_then(|v| v.as_u64());
-                if let (Some(s), Some(l)) = (start, length) {
-                    immutables.push((s as usize, l as usize));
-                }
-            }
-        }
+    if let Some(layout) = storage_layout.as_mut() {
+        layout.qualify_equal_names(&out["sources"]);
     }
+    let immutables = immutable_ranges(contract);
 
     // ---- 5. Source files BY SOLC'S SOURCE ID, which is what the source map indexes -------
-    let out_sources = out
-        .get("sources")
-        .and_then(|v| v.as_object())
-        .ok_or_else(|| eyre::eyre!("solc output is missing the 'sources' object"))?;
-    let mut by_id: Vec<(u64, String)> = out_sources
-        .iter()
-        .filter_map(|(path, s)| {
-            s.get("id")
-                .and_then(|v| v.as_u64())
-                .map(|id| (id, path.clone()))
-        })
-        .collect();
-    by_id.sort();
+    let by_id = source_names_by_id(&out)?;
     let mut source_paths = Vec::with_capacity(by_id.len());
     let mut source_contents = Vec::with_capacity(by_id.len());
-    for (_, path) in &by_id {
+    for path in &by_id {
         source_paths.push(PathBuf::from(path));
         source_contents.push(
             input_sources
@@ -1027,19 +1087,7 @@ pub fn compile_sourcify_bundle_with_immutables(
                 .to_string(),
         );
     }
-    // The AST, in the shape `SolidityAst::from_combined_json` reads: `sources.<path>.AST`.
-    let mut ast_sources = serde_json::Map::new();
-    for (path, s) in out_sources {
-        if let Some(ast) = s.get("ast").or_else(|| s.get("legacyAST")) {
-            ast_sources.insert(path.clone(), serde_json::json!({ "AST": ast }));
-        }
-    }
-    let solidity_ast = if ast_sources.is_empty() {
-        None
-    } else {
-        SolidityAst::from_combined_json(&serde_json::json!({ "sources": ast_sources }).to_string())
-            .ok()
-    };
+    let solidity_ast = solidity_ast_of(&out, &input);
 
     Ok(SourcifyRecompile {
         artifacts: ContractArtifacts {

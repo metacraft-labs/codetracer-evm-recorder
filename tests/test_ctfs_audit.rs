@@ -63,7 +63,7 @@ async fn record_flow_test() -> tempfile::TempDir {
     let solc_out = Command::new("solc")
         .args([
             "--combined-json",
-            "abi,bin,bin-runtime,srcmap-runtime,storage-layout,ast",
+            "abi,bin,bin-runtime,srcmap-runtime,storage-layout,ast,metadata",
             "--no-cbor-metadata",
             "contracts/FlowTest.sol",
         ])
@@ -77,7 +77,11 @@ async fn record_flow_test() -> tempfile::TempDir {
     );
     let raw_json = String::from_utf8(solc_out.stdout).unwrap();
     let compiled: serde_json::Value = serde_json::from_str(&raw_json).unwrap();
-    let ast = SolidityAst::from_combined_json(&raw_json).unwrap();
+    let ast = SolidityAst::from_combined_json(
+        &raw_json,
+        codetracer_evm_recorder::locals::CompilerSettings::InMetadata,
+    )
+    .unwrap();
 
     let contracts = compiled["contracts"].as_object().unwrap();
     let (_, contract) = contracts

@@ -327,8 +327,14 @@ package codetracer_evm_recorder:
         ] & traceInputs & completeTestSourceInputs,
         extraOutputs = @["target/debug/deps"])
 
+      # The dev environment names the older compiler that one test needs.
+      var testsRunEnv = recorderCompilerEnv
+      let solcWithoutSourceIds = getEnv("SOLC_0_8_19")
+      if solcWithoutSourceIds.len > 0:
+        testsRunEnv.add(("SOLC_0_8_19", solcWithoutSourceIds))
+
       let testsRun = cargo.test(
-        extraEnv = recorderCompilerEnv,
+        extraEnv = testsRunEnv,
         actionId = "codetracer-evm-recorder.cargo-test-run",
         after = @[testsBuild.action, decoderBuild],
         extraInputs = @[

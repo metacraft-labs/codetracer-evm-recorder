@@ -1,7 +1,8 @@
 //! Parser for the Solidity AST produced by `solc --combined-json ast`.
 //!
 //! We extract function definitions and their local variable declarations so
-//! that the stack tracker can match stack slots to variable names.
+//! that stack slots can be matched to variable names; [`crate::locals`] reads
+//! from the same AST where each local lives and when it is set.
 //!
 //! Only **unoptimized** Solidity code is targeted.  With `--optimize` the
 //! compiler rearranges the stack in ways that make a simple source-offset
@@ -201,6 +202,9 @@ impl FunctionDef {
 pub struct SolidityAst {
     /// All function/constructor/fallback definitions found in the AST.
     pub functions: Vec<FunctionDef>,
+    /// Where the locals of these functions live and which instructions write
+    /// them.
+    pub locals: std::sync::Arc<crate::locals::LocalsModel>,
 }
 
 impl SolidityAst {
@@ -219,9 +223,15 @@ impl SolidityAst {
     ///
     /// This function is tolerant of missing fields and silently skips nodes it
     /// cannot parse.
-    pub fn from_combined_json(json: &str) -> eyre::Result<Self> {
+    pub fn from_combined_json(
+        json: &str,
+        settings: crate::locals::CompilerSettings<'_>,
+    ) -> eyre::Result<Self> {
         let root: Value = serde_json::from_str(json)?;
-        let mut ast = SolidityAst::default();
+        let mut ast = SolidityAst {
+            locals: std::sync::Arc::new(crate::locals::LocalsModel::from_output(&root, settings)),
+            ..Self::default()
+        };
 
         if let Some(sources) = root.get("sources").and_then(|v| v.as_object()) {
             for (_path, src_obj) in sources {
@@ -544,6 +554,7 @@ impl SolidityAst {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::locals::CompilerSettings;
 
     #[test]
     fn test_source_range_parse() {
@@ -615,7 +626,7 @@ mod tests {
             }
         }"#;
 
-        let ast = SolidityAst::from_combined_json(json).unwrap();
+        let ast = SolidityAst::from_combined_json(json, CompilerSettings::InMetadata).unwrap();
         assert_eq!(ast.functions.len(), 1);
 
         let f = &ast.functions[0];
@@ -677,7 +688,7 @@ mod tests {
             }
         }"#;
 
-        let ast = SolidityAst::from_combined_json(json).unwrap();
+        let ast = SolidityAst::from_combined_json(json, CompilerSettings::InMetadata).unwrap();
         assert_eq!(ast.functions.len(), 1);
         let f = &ast.functions[0];
         assert_eq!(f.parameters.len(), 2);
@@ -730,7 +741,7 @@ mod tests {
             }
         }"#;
 
-        let ast = SolidityAst::from_combined_json(json).unwrap();
+        let ast = SolidityAst::from_combined_json(json, CompilerSettings::InMetadata).unwrap();
         let f = &ast.functions[0];
         assert_eq!(f.local_variables.len(), 1);
         let var = &f.local_variables[0];
@@ -800,7 +811,7 @@ mod tests {
             }
         }"#;
 
-        let ast = SolidityAst::from_combined_json(json).unwrap();
+        let ast = SolidityAst::from_combined_json(json, CompilerSettings::InMetadata).unwrap();
         let f = &ast.functions[0];
         assert_eq!(f.parameters.len(), 1);
         assert_eq!(f.parameters[0].name, "a");
@@ -863,7 +874,7 @@ mod tests {
             }
         }"#;
 
-        let ast = SolidityAst::from_combined_json(json).unwrap();
+        let ast = SolidityAst::from_combined_json(json, CompilerSettings::InMetadata).unwrap();
         let f = &ast.functions[0];
         let local_names: Vec<_> = f.local_variables.iter().map(|v| v.name.as_str()).collect();
         // Both the for-loop init var "i" and the body var "temp" should be collected.
@@ -920,7 +931,7 @@ mod tests {
             }
         }"#;
 
-        let ast = SolidityAst::from_combined_json(json).unwrap();
+        let ast = SolidityAst::from_combined_json(json, CompilerSettings::InMetadata).unwrap();
         let f = &ast.functions[0];
         assert_eq!(f.local_variables.len(), 1);
         assert_eq!(f.local_variables[0].name, "x");

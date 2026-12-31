@@ -27,6 +27,7 @@ use revm::{
 };
 
 use crate::inspector::{CodeTracerInspector, ExecutionData};
+use crate::ran_code::{RanCode, RanCodeInspector};
 
 /// Knobs for [`replay_transaction_detailed`].
 #[derive(Debug, Clone, Copy, Default)]
@@ -46,6 +47,8 @@ pub struct ReplayOptions {
 pub struct ReplayedTransaction {
     /// Steps / calls / logs captured from the target transaction.
     pub execution: ExecutionData,
+    /// The code that ran at each address.
+    pub ran_code: RanCode,
     /// `eth_chainId` of the endpoint the replay ran against.
     pub chain_id: u64,
     /// Block the target transaction was mined in.
@@ -232,7 +235,7 @@ pub async fn replay_transaction_detailed(
     } else {
         CodeTracerInspector::new()
     };
-    let mut tracing_evm = evm.with_inspector(inspector);
+    let mut tracing_evm = evm.with_inspector((inspector, RanCodeInspector::default()));
     let outcome = tracing_evm
         .inspect_tx_commit(target_tx_env)
         .map_err(|e| eyre::eyre!("failed to replay target tx: {:?}", e))?;
@@ -241,9 +244,10 @@ pub async fn replay_transaction_detailed(
     let gas_used = outcome.gas_used();
     let output = outcome.output().cloned().unwrap_or_default();
 
-    let data = tracing_evm.into_inspector().into_execution_data();
+    let (inspector, ran) = tracing_evm.into_inspector();
     Ok(ReplayedTransaction {
-        execution: data,
+        execution: inspector.into_execution_data(),
+        ran_code: ran.codes,
         tx_hash,
         input: AlloyTransactionTrait::input(&tx).clone(),
         chain_id,
@@ -355,11 +359,12 @@ where
         cfg.chain_id = chain_id;
     });
     let fresh = || {
-        if options.capture_memory {
+        let inspector = if options.capture_memory {
             CodeTracerInspector::with_memory_capture()
         } else {
             CodeTracerInspector::new()
-        }
+        };
+        (inspector, RanCodeInspector::default())
     };
     let mut evm = ctx.build_mainnet_with_inspector(fresh());
 
@@ -381,10 +386,10 @@ where
                 break;
             }
         };
-        let execution =
-            std::mem::replace(&mut evm.inspector, CodeTracerInspector::new()).into_execution_data();
+        let (inspector, ran) = std::mem::take(&mut evm.inspector);
         on_tx(ReplayedTransaction {
-            execution,
+            execution: inspector.into_execution_data(),
+            ran_code: ran.codes,
             tx_hash: tx_hashes[index],
             input: AlloyTransactionTrait::input(tx).clone(),
             chain_id,

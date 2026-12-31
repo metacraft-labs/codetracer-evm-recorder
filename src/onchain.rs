@@ -60,6 +60,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use alloy::primitives::{Address, TxHash};
 use alloy::providers::Provider;
@@ -67,6 +68,7 @@ use eyre::{Context, Result};
 
 use crate::contract_registry::{ContractArtifacts, ContractRegistry, SourceMatch};
 use crate::inspector::ExecutionData;
+use crate::local_sources::{LocalMatch, LocalSources};
 use crate::recorder::EvmRecorder;
 use crate::replay::{
     ReplayOptions, ReplayedTransaction, build_provider, replay_block, replay_transaction_detailed,
@@ -74,6 +76,7 @@ use crate::replay::{
 use crate::revert_decode;
 use crate::source_fetcher;
 use crate::source_map::{SourceMap, build_pc_to_instruction_index};
+use crate::storage_state;
 use crate::structlog::StructLog;
 use codetracer_trace_writer_nim::NimTraceReaderHandle;
 
@@ -91,6 +94,11 @@ use codetracer_trace_writer_nim::NimTraceReaderHandle;
 /// 22,500,000: 7 of 21 transactions at the cap, one of them 16,156 steps of
 /// 30,367).
 pub const DEFAULT_MAX_SOURCE_LOOKUPS: usize = 8;
+
+/// Chain ids that development nodes use: 31337 (Anvil, Hardhat) and 1337
+/// (Ganache, `geth --dev`). An address there means nothing to anybody else, so
+/// Sourcify is never asked about one.
+const LOCAL_CHAIN_IDS: [u64; 2] = [31337, 1337];
 
 // ---------------------------------------------------------------------------
 // ExecutionData -> structLogs
@@ -174,8 +182,10 @@ fn encode_memory_words(memory: &[u8]) -> Vec<String> {
 ///    diagnostics, which is more useful than a silent substitution.
 /// 2. `solc-<semver>` on `PATH` (the solc-select / nixpkgs multi-version
 ///    naming).
-/// 3. `~/.svm/<semver>/solc-<semver>` (foundry's svm layout — populated if
-///    the machine has ever built a project pinned to that release).
+/// 3. `<svm>/<semver>/solc-<semver>` (foundry's svm layout — populated if
+///    the machine has ever built a project pinned to that release), where
+///    `<svm>` is `~/.svm` or, on newer installations, `svm` in the user's data
+///    folder.
 /// 4. `solc`.
 ///
 /// Returns the command plus whether it was chosen BECAUSE of the version or
@@ -197,13 +207,19 @@ pub fn resolve_solc_for_version(full_version: &str) -> (String, bool) {
         return (found, true);
     }
 
-    if let Some(home) = std::env::var_os("HOME") {
-        let svm = PathBuf::from(home)
-            .join(".svm")
-            .join(semver)
-            .join(&versioned);
-        if svm.is_file() {
-            return (svm.to_string_lossy().into_owned(), true);
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        let data = std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".local/share"));
+        for svm in [
+            home.join(".svm"),
+            data.join("svm"),
+            home.join("Library/Application Support/svm"),
+        ] {
+            let found = svm.join(semver).join(&versioned);
+            if found.is_file() {
+                return (found.to_string_lossy().into_owned(), true);
+            }
         }
     }
 
@@ -355,8 +371,10 @@ pub enum SourceOutcome {
         /// A full match: the deployed code is the recompile byte for byte,
         /// its metadata section included (immutable values masked).
         /// Otherwise a partial match: the two differ only in the hash values
-        /// of their metadata sections (see [`compare_recompile`]).
+        /// of their metadata sections, or have none (see [`compare_recompile`]).
         full: bool,
+        /// Whether the deployed code has a hash of its sources.
+        has_hash: bool,
         /// Bytes of common prefix between recompiled and deployed code.
         prefix_match: usize,
         /// Length of the deployed runtime bytecode.
@@ -388,6 +406,29 @@ pub enum SourceOutcome {
     /// The address has no code at the target block (an EOA or a
     /// self-destructed contract); nothing to look up.
     NoCode,
+    /// The deployed code is that of one contract of the local sources.
+    LocalMapped {
+        /// `file:Name`.
+        contract: String,
+        source_files: usize,
+        /// Whether the deployed code is the compiled code including a hash of
+        /// the sources in its metadata section.
+        full: bool,
+        /// What is not certain when it is not full.
+        caveat: Option<String>,
+    },
+    /// No contract of the local sources has the deployed code.
+    LocalUnmatched {
+        /// Contracts compared.
+        compared: usize,
+        /// Why a contract that may have been meant was not used.
+        notes: Vec<String>,
+    },
+    /// Several contracts of the local sources have the deployed code, so none
+    /// of them is used.
+    LocalAmbiguous { contracts: Vec<String> },
+    /// Not asked of Sourcify because the chain is a local development chain.
+    LocalChain { chain_id: u64 },
     /// Not asked of Sourcify because `max_source_lookups` addresses already
     /// were. Its disassembly listing is registered all the same, so its steps
     /// are in the container at instruction level.
@@ -402,16 +443,88 @@ impl SourceOutcome {
     /// registered for the address.
     pub fn source_match(&self) -> Option<SourceMatch> {
         match self {
-            SourceOutcome::Mapped { full: true, .. } => Some(SourceMatch::Full),
-            SourceOutcome::Mapped { full: false, .. } => Some(SourceMatch::Partial),
+            SourceOutcome::Mapped { full: true, .. }
+            | SourceOutcome::LocalMapped { full: true, .. } => Some(SourceMatch::Full),
+            SourceOutcome::Mapped { full: false, .. }
+            | SourceOutcome::LocalMapped { full: false, .. } => Some(SourceMatch::Partial),
             SourceOutcome::BytecodeMismatch { kept: true, .. } => Some(SourceMatch::KeptMismatch),
             SourceOutcome::BytecodeMismatch { kept: false, .. }
             | SourceOutcome::NotVerified
             | SourceOutcome::RecompileFailed { .. }
             | SourceOutcome::Initcode { .. }
             | SourceOutcome::NoCode
+            | SourceOutcome::LocalUnmatched { .. }
+            | SourceOutcome::LocalAmbiguous { .. }
+            | SourceOutcome::LocalChain { .. }
             | SourceOutcome::LookupCapped { .. } => None,
         }
+    }
+}
+
+/// What is not certain when code equals the deployed code, but not a hash of the
+/// sources in it.
+pub fn partial_match_caveat(has_hash: bool) -> &'static str {
+    if has_hash {
+        "only the metadata hash differs, so names, comments and line numbers can be different"
+    } else {
+        "it has no metadata hash, so names, comments and line numbers could not be checked"
+    }
+}
+
+/// What the recording itself says about an address whose source is not
+/// certain, as the label and text of an event. `None` when there is nothing to
+/// add: the source is certain, or the steps are visibly opcodes and no contract
+/// had to be chosen.
+fn source_note(lookup: &SourceLookup) -> Option<(&'static str, String)> {
+    let address = lookup.address;
+    match &lookup.outcome {
+        SourceOutcome::LocalMapped {
+            contract,
+            caveat: Some(caveat),
+            ..
+        } => Some((
+            "SourceMatch",
+            format!(
+                "{address} is shown with the source of {contract}: it has the deployed code, {caveat}"
+            ),
+        )),
+        SourceOutcome::Mapped {
+            contract_name,
+            full: false,
+            has_hash,
+            ..
+        } => Some((
+            "SourceMatch",
+            format!(
+                "{address} is shown with the source of {contract_name}: it has the deployed \
+                code, {}",
+                partial_match_caveat(*has_hash)
+            ),
+        )),
+        SourceOutcome::BytecodeMismatch {
+            reason, kept: true, ..
+        } => Some((
+            "SourceMatch",
+            format!(
+                "{address} is shown with a source that does not give the deployed code \
+                ({reason}), so its lines may be wrong"
+            ),
+        )),
+        // Without a listing each call says that it has no steps.
+        SourceOutcome::LocalAmbiguous { contracts }
+            if lookup.disassembly_instructions.is_some() =>
+        {
+            Some((
+                "NoSource",
+                format!(
+                    "{address} is shown as opcodes: {} contracts have its code equally ({}), so \
+                none is used",
+                    contracts.len(),
+                    contracts.join(", ")
+                ),
+            ))
+        }
+        _ => None,
     }
 }
 
@@ -447,6 +560,9 @@ pub struct OnchainOptions {
     pub out_dir: PathBuf,
     /// Skip Sourcify entirely and record at EVM-opcode granularity.
     pub skip_source_fetch: bool,
+    /// Take sources from this project and from nowhere else: with it, Sourcify
+    /// is not asked about any address.
+    pub local_sources: Option<Arc<LocalSources>>,
     /// Keep recompiled artifacts whose bytecode disagrees with the deployed
     /// code.  Off by default: a misaligned source map attributes steps to
     /// the wrong lines, which is worse than no attribution.
@@ -555,6 +671,7 @@ impl OnchainOptions {
             tx_hash,
             out_dir: out_dir.into(),
             skip_source_fetch: false,
+            local_sources: None,
             allow_source_mismatch: false,
             max_source_lookups: DEFAULT_MAX_SOURCE_LOOKUPS,
             capture_memory: true,
@@ -756,6 +873,8 @@ async fn record_replayed(
     let mut lookups = Vec::with_capacity(addresses.len());
     let mut mapped = 0usize;
     let mut unverified_kept = 0usize;
+    let mut opening_source = None;
+    let mut keys = Vec::with_capacity(addresses.len());
 
     // Same provider construction as the replay, so these reads get the same
     // rate-limit retry.
@@ -769,6 +888,7 @@ async fn record_replayed(
                 registry.register(*address, artifacts);
                 n
             });
+            keys.push(*address);
             lookups.push(SourceLookup {
                 address: *address,
                 outcome: SourceOutcome::Initcode { bytes: code.len() },
@@ -776,38 +896,84 @@ async fn record_replayed(
             });
             continue;
         }
-        let lookup_allowed = sourcify_lookups < options.max_source_lookups;
-        if lookup_allowed {
-            sourcify_lookups += 1;
+        // One address can run different code: a call that fails also takes back the
+        // contracts it created, and the next one created gets the same address.
+        let ran = replayed.ran_code.get(address);
+        let ran = ran.map(Vec::as_slice).unwrap_or_default();
+        let codes: Vec<ExecutedCode> = match ran {
+            [] | [_] => vec![ExecutedCode {
+                key: *address,
+                address: *address,
+                code: ran.first().map(|(_, code)| code.clone()),
+            }],
+            several => several
+                .iter()
+                .map(|(step, code)| ExecutedCode {
+                    key: registry.other_code(*step, *address),
+                    address: *address,
+                    code: Some(code.clone()),
+                })
+                .collect(),
+        };
+        for executed in codes {
+            keys.push(executed.key);
+            if let Some(local) = &options.local_sources {
+                let (outcome, disassembly_instructions, file_index) = resolve_local_source(
+                    &provider,
+                    executed,
+                    replayed.block_number,
+                    options,
+                    local,
+                    &mut registry,
+                )
+                .await;
+                if *address == entry_point {
+                    opening_source = file_index;
+                }
+                if counts_as_mapped(&outcome) {
+                    mapped += 1;
+                }
+                lookups.push(SourceLookup {
+                    address: *address,
+                    outcome,
+                    disassembly_instructions,
+                });
+                continue;
+            }
+            let lookup_allowed = sourcify_lookups < options.max_source_lookups;
+            if lookup_allowed {
+                sourcify_lookups += 1;
+            }
+            let (outcome, disassembly_instructions) = resolve_source_for_address(
+                &provider,
+                executed,
+                replayed.chain_id,
+                replayed.block_number,
+                options,
+                lookup_allowed,
+                &mut registry,
+            )
+            .await;
+            if counts_as_mapped(&outcome) {
+                mapped += 1;
+            }
+            if kept_unverified(&outcome) {
+                unverified_kept += 1;
+            }
+            lookups.push(SourceLookup {
+                address: *address,
+                outcome,
+                disassembly_instructions,
+            });
         }
-        let (outcome, disassembly_instructions) = resolve_source_for_address(
-            &provider,
-            *address,
-            replayed.chain_id,
-            replayed.block_number,
-            options,
-            lookup_allowed,
-            &mut registry,
-        )
-        .await;
-        if counts_as_mapped(&outcome) {
-            mapped += 1;
-        }
-        if kept_unverified(&outcome) {
-            unverified_kept += 1;
-        }
-        lookups.push(SourceLookup {
-            address: *address,
-            outcome,
-            disassembly_instructions,
-        });
     }
 
     // ------------------------------------------------------------------ //
     // 4. Materialise the recovered sources next to the container, and     //
     //    point the artifacts at them.                                     //
     // ------------------------------------------------------------------ //
-    materialise_sources(&mut registry, &addresses, &options.out_dir)?;
+    let project = options.local_sources.as_ref().map(|local| local.folder());
+    materialise_sources(&mut registry, &keys, &options.out_dir, project)?;
     // Beside each initcode listing, the bytes and their keccak256, so a consumer can key
     // the listing by the code it describes without hashing it again.
     for (address, code) in &initcodes {
@@ -827,10 +993,6 @@ async fn record_replayed(
             dir.join(format!("{address:#x}.initcode.json")),
             serde_json::to_string_pretty(&record)?,
         )?;
-    }
-
-    if registry.get(&entry_point).is_some() {
-        registry.set_default(entry_point);
     }
 
     // ------------------------------------------------------------------ //
@@ -861,6 +1023,29 @@ async fn record_replayed(
     recorder
         .initialize()
         .context("failed to initialize EvmRecorder")?;
+
+    if let Some(index) = opening_source {
+        recorder.set_opening_source(index);
+    }
+    recorder.set_source_notes(lookups.iter().filter_map(source_note).collect());
+
+    // Arrays and structs are shown whole, so load the elements that the
+    // transaction doesn't touch. The state before the block is the state before
+    // the transaction only for the first one; for a later one these elements
+    // stay "not known".
+    if options.local_sources.is_some() && replayed.tx_index == 0 {
+        let before = replayed.block_number.saturating_sub(1);
+        let mut initial_storage = Vec::new();
+        for (address, slot) in storage_state::slots_to_load(&struct_logs, &registry) {
+            let value = provider
+                .get_storage_at(address, slot)
+                .number(before)
+                .await
+                .with_context(|| format!("eth_getStorageAt failed for {address} slot {slot}"))?;
+            initial_storage.push(((address, slot), value));
+        }
+        recorder.set_initial_storage(initial_storage);
+    }
 
     recorder
         .record_from_structlog_multi_contract(&struct_logs, &registry, entry_point)
@@ -946,7 +1131,10 @@ async fn record_replayed(
 /// Whether an address's outcome counts towards [`OnchainRecording::mapped_addresses`]:
 /// only a recompile that describes the deployed code does.
 fn counts_as_mapped(outcome: &SourceOutcome) -> bool {
-    matches!(outcome, SourceOutcome::Mapped { .. })
+    matches!(
+        outcome,
+        SourceOutcome::Mapped { .. } | SourceOutcome::LocalMapped { .. }
+    )
 }
 
 /// Whether an address's outcome counts towards
@@ -1077,21 +1265,49 @@ fn executed_addresses(replayed: &ReplayedTransaction) -> Vec<Address> {
     ordered
 }
 
-/// Resolve one address's artifacts: verified source where it is usable, a
-/// disassembly listing otherwise, and register whichever won.
+/// Code that the replay ran, to find a source for.
+struct ExecutedCode {
+    /// What the registry gets its artifacts under.
+    key: Address,
+    address: Address,
+    /// The code itself. `None` when the replay did not see it.
+    code: Option<alloy::primitives::Bytes>,
+}
+
+impl From<Address> for ExecutedCode {
+    fn from(address: Address) -> Self {
+        Self {
+            key: address,
+            address,
+            code: None,
+        }
+    }
+}
+
+/// The code that ran, and the address that holds it, which is another one for an EIP-7702
+/// account. An error is the outcome to report instead.
 ///
-/// Returns the lookup outcome plus the instruction count of the disassembly
-/// listing when the fallback was what got registered, so the caller can say
-/// which kind of recording this address contributed.
-async fn resolve_source_for_address<P: Provider>(
+/// The chain is asked for the state after the block. A contract may be gone then or have been
+/// replaced, so the code itself is taken from the replay.
+async fn running_code<P: Provider>(
+    provider: &P,
+    executed: &ExecutedCode,
+    block_number: u64,
+) -> Result<(alloy::primitives::Bytes, Address), SourceOutcome> {
+    let on_chain = code_after_block(provider, executed.address, block_number).await;
+    match (&executed.code, on_chain) {
+        (Some(code), Ok((_, holder))) => Ok((code.clone(), holder)),
+        (Some(code), Err(_)) => Ok((code.clone(), executed.address)),
+        (None, on_chain) => on_chain,
+    }
+}
+
+/// [`running_code`] as the chain has it after `block_number`.
+async fn code_after_block<P: Provider>(
     provider: &P,
     address: Address,
-    chain_id: u64,
     block_number: u64,
-    options: &OnchainOptions,
-    lookup_allowed: bool,
-    registry: &mut ContractRegistry,
-) -> (SourceOutcome, Option<usize>) {
+) -> Result<(alloy::primitives::Bytes, Address), SourceOutcome> {
     let deployed = match provider
         .get_code_at(address)
         .block_id(block_number.into())
@@ -1101,17 +1317,14 @@ async fn resolve_source_for_address<P: Provider>(
         Err(err) => {
             // Without the deployed code there is no bytecode check and no
             // listing to fall back to, so this address stays unmapped.
-            return (
-                SourceOutcome::RecompileFailed {
-                    reason: format!("eth_getCode at block {block_number} failed: {err}"),
-                    solc: String::new(),
-                },
-                None,
-            );
+            return Err(SourceOutcome::RecompileFailed {
+                reason: format!("eth_getCode at block {block_number} failed: {err}"),
+                solc: String::new(),
+            });
         }
     };
     if deployed.is_empty() {
-        return (SourceOutcome::NoCode, None);
+        return Err(SourceOutcome::NoCode);
     }
 
     // AN EIP-7702 ACCOUNT HOLDS A DESIGNATOR, NOT THE CODE IT RUNS. Its code is the 23 bytes
@@ -1120,28 +1333,96 @@ async fn resolve_source_for_address<P: Provider>(
     // them were dropped and PCs inside them named instructions that never ran (mainnet block
     // 22,500,000: 378 steps captured, 5 in the container). So the delegate's code is listed,
     // and looked up on Sourcify, under the ACCOUNT's address, which is where the frame is keyed.
-    let (deployed, source_address) = match delegation_target(&deployed) {
-        None => (deployed, address),
+    match delegation_target(&deployed) {
+        None => Ok((deployed, address)),
         Some(delegate) => match provider
             .get_code_at(delegate)
             .block_id(block_number.into())
             .await
         {
-            Ok(code) if !code.is_empty() => (code, delegate),
-            Ok(_) => return (SourceOutcome::NoCode, None),
-            Err(err) => {
-                return (
-                    SourceOutcome::RecompileFailed {
-                        reason: format!(
-                            "eth_getCode for {address}'s EIP-7702 delegate {delegate} at \
-                             block {block_number} failed: {err}"
-                        ),
-                        solc: String::new(),
-                    },
-                    None,
-                );
-            }
+            Ok(code) if !code.is_empty() => Ok((code, delegate)),
+            Ok(_) => Err(SourceOutcome::NoCode),
+            Err(err) => Err(SourceOutcome::RecompileFailed {
+                reason: format!(
+                    "eth_getCode for {address}'s EIP-7702 delegate {delegate} at \
+                     block {block_number} failed: {err}"
+                ),
+                solc: String::new(),
+            }),
         },
+    }
+}
+
+/// Resolve one address with the local project's contracts, or register its disassembly
+/// listing. The third value is the matched contract's own file among its sources.
+async fn resolve_local_source<P: Provider>(
+    provider: &P,
+    executed: ExecutedCode,
+    block_number: u64,
+    options: &OnchainOptions,
+    local: &LocalSources,
+    registry: &mut ContractRegistry,
+) -> (SourceOutcome, Option<usize>, Option<usize>) {
+    let address = executed.key;
+    let (deployed, source_address) = match running_code(provider, &executed, block_number).await {
+        Ok(code) => code,
+        Err(outcome) => return (outcome, None, None),
+    };
+    let outcome = match local.find(source_address, &deployed) {
+        LocalMatch::One(found) => {
+            let outcome = SourceOutcome::LocalMapped {
+                contract: found.label,
+                source_files: found.artifacts.source_paths.len(),
+                full: found.full,
+                caveat: found.caveat,
+            };
+            registry.register(address, found.artifacts);
+            return (outcome, None, Some(found.file_index));
+        }
+        LocalMatch::None { compared, notes } => SourceOutcome::LocalUnmatched { compared, notes },
+        LocalMatch::Several(contracts) => SourceOutcome::LocalAmbiguous { contracts },
+    };
+    let instructions = options.disassembly_fallback.then(|| {
+        let (artifacts, instructions) = disassembly_artifacts(address, &deployed);
+        registry.register(address, artifacts);
+        instructions
+    });
+    if let SourceOutcome::LocalAmbiguous { contracts } = &outcome
+        && instructions.is_none()
+    {
+        registry.register_unknown(
+            address,
+            format!(
+                "{} contracts have the code at {} equally ({}), so its steps are not recorded",
+                contracts.len(),
+                executed.address,
+                contracts.join(", ")
+            ),
+        );
+    }
+    (outcome, instructions, None)
+}
+
+/// Resolve one address's artifacts: verified source where it is usable, a
+/// disassembly listing otherwise, and register whichever won.
+///
+/// Returns the lookup outcome plus the instruction count of the disassembly
+/// listing when the fallback was what got registered, so the caller can say
+/// which kind of recording this address contributed.
+async fn resolve_source_for_address<P: Provider>(
+    provider: &P,
+    executed: impl Into<ExecutedCode>,
+    chain_id: u64,
+    block_number: u64,
+    options: &OnchainOptions,
+    lookup_allowed: bool,
+    registry: &mut ContractRegistry,
+) -> (SourceOutcome, Option<usize>) {
+    let executed = executed.into();
+    let address = executed.key;
+    let (deployed, source_address) = match running_code(provider, &executed, block_number).await {
+        Ok(code) => code,
+        Err(outcome) => return (outcome, None),
     };
 
     // Registers the disassembly listing and reports how many instructions it
@@ -1159,6 +1440,10 @@ async fn resolve_source_for_address<P: Provider>(
     if options.skip_source_fetch {
         let instructions = fall_back(registry);
         return (SourceOutcome::NotVerified, instructions);
+    }
+    if LOCAL_CHAIN_IDS.contains(&chain_id) {
+        let instructions = fall_back(registry);
+        return (SourceOutcome::LocalChain { chain_id }, instructions);
     }
     if !lookup_allowed {
         let instructions = fall_back(registry);
@@ -1212,6 +1497,7 @@ async fn resolve_source_for_address<P: Provider>(
             contract_name: artifacts.name.clone(),
             source_files: artifacts.source_paths.len(),
             full,
+            has_hash: crate::source_fetcher::has_metadata_hash(&deployed),
             prefix_match,
             deployed_len: deployed.len(),
             ast: artifacts.solidity_ast.is_some(),
@@ -1244,20 +1530,20 @@ async fn resolve_source_for_address<P: Provider>(
 /// How a recompile compares with the code deployed at the address it was
 /// compiled for.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct RecompileComparison {
+pub(crate) struct RecompileComparison {
     /// Bytes of common prefix between the recompile (without its metadata
     /// section) and the deployed code, with the deployed code's immutable
     /// values masked.
-    prefix_match: usize,
+    pub(crate) prefix_match: usize,
     /// Whether the recompile's artifacts (source map, AST, storage layout)
     /// describe the deployed code, so the address may be mapped with them.
-    describes_deployed: bool,
+    pub(crate) describes_deployed: bool,
     /// Whether the match is full rather than partial (see
     /// [`compare_recompile`]). False when `describes_deployed` is.
-    full: bool,
+    pub(crate) full: bool,
     /// Why the recompile does not describe the deployed code. `None` exactly
     /// when `describes_deployed` is true.
-    mismatch: Option<String>,
+    pub(crate) mismatch: Option<String>,
 }
 
 /// The deployed code with the bytes of every immutable range set to zero.
@@ -1358,6 +1644,17 @@ fn check_immutable_ranges(
     Ok(())
 }
 
+/// Whether `deployed` is the recompile after masking immutable values.
+/// Shared with `record`, which matches a pre-deployed contract the same way.
+pub fn deployed_code_matches_recompile(
+    recompiled: &[u8],
+    recompiled_metadata: &[u8],
+    deployed: &[u8],
+    immutables: &[(usize, usize)],
+) -> bool {
+    compare_recompile(recompiled, recompiled_metadata, deployed, immutables).describes_deployed
+}
+
 /// Compare a recompile with the code deployed at its address, after
 /// masking `immutables` (byte ranges as `(start, length)`, as solc reports
 /// them for the recompile) in the deployed code.
@@ -1373,7 +1670,9 @@ fn check_immutable_ranges(
 /// The recompile describes the deployed code in exactly two cases:
 ///
 /// 1. **Full match**: the masked deployed code is `recompiled` followed by
-///    `recompiled_metadata`, byte for byte.
+///    `recompiled_metadata`, byte for byte. When that section has no hash of
+///    the sources, the match is partial all the same: another contract with
+///    other names and comments can have equal code.
 /// 2. **Partial match**: the masked deployed code is `recompiled` followed
 ///    by a metadata section other than `recompiled_metadata`, where
 ///    - the deployed section is the one its last two bytes declare, cut
@@ -1411,7 +1710,7 @@ fn check_immutable_ranges(
 /// be zero inside every range. So every byte of the deployed code is
 /// compared with the recompile, is inside a checked range, or, in a partial
 /// match only, is inside the value of a hash key of the metadata map.
-fn compare_recompile(
+pub(crate) fn compare_recompile(
     recompiled: &[u8],
     recompiled_metadata: &[u8],
     deployed: &[u8],
@@ -1437,7 +1736,7 @@ fn compare_recompile(
     RecompileComparison {
         prefix_match,
         describes_deployed: verdict.is_ok(),
-        full: verdict == Ok(true),
+        full: verdict == Ok(true) && crate::source_fetcher::has_metadata_hash(deployed),
         mismatch: verdict.err(),
     }
 }
@@ -1579,10 +1878,14 @@ fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
 /// container's own `paths` stream, so the files have to exist — and the
 /// order of `source_paths` has to be preserved exactly, because the source
 /// map's `file_index` indexes into it.
+///
+/// Files of a local project (`project`) are copied too, but the artifacts keep
+/// their own paths, so that an editor opens the project's file.
 fn materialise_sources(
     registry: &mut ContractRegistry,
     addresses: &[Address],
     out_dir: &Path,
+    project: Option<&Path>,
 ) -> Result<()> {
     let sources_root = out_dir.join("sources");
     for address in addresses {
@@ -1592,7 +1895,11 @@ fn materialise_sources(
         let per_contract = sources_root.join(format!("{address:#x}"));
         let mut rewritten: Vec<PathBuf> = Vec::with_capacity(artifacts.source_paths.len());
         for (index, original) in artifacts.source_paths.iter().enumerate() {
-            let target = per_contract.join(sanitise_source_path(original, index));
+            let own_file = project.is_some() && original.is_absolute();
+            let name = project
+                .and_then(|f| original.strip_prefix(f).ok())
+                .unwrap_or(original);
+            let target = per_contract.join(sanitise_source_path(name, index));
             if let Some(parent) = target.parent() {
                 std::fs::create_dir_all(parent)
                     .with_context(|| format!("cannot create source dir: {}", parent.display()))?;
@@ -1604,7 +1911,7 @@ fn materialise_sources(
                 .unwrap_or("");
             std::fs::write(&target, contents)
                 .with_context(|| format!("cannot write source file: {}", target.display()))?;
-            rewritten.push(target);
+            rewritten.push(if own_file { original.clone() } else { target });
         }
         artifacts.source_paths = rewritten;
     }
@@ -3016,6 +3323,7 @@ mod tests {
                 contract_name: "Recompiled".to_string(),
                 source_files: 1,
                 full: true,
+                has_hash: true,
                 prefix_match: CODE.len(),
                 deployed_len: CODE.len(),
                 ast: false,
@@ -3049,6 +3357,7 @@ mod tests {
                 contract_name: "Recompiled".to_string(),
                 source_files: 1,
                 full,
+                has_hash: true,
                 prefix_match: CODE.len(),
                 deployed_len: CODE.len(),
                 ast: false,
@@ -3160,7 +3469,8 @@ mod tests {
                 "anvil is not on PATH: this test resolves against a real chain and \
                  must not be silently skipped; run it inside `nix develop`"
             );
-            let anvil = crate::anvil_node::spawn(alloy::node_bindings::Anvil::new())
+            // Not the id of a local node: verified source is for public chains.
+            let anvil = crate::anvil_node::spawn(alloy::node_bindings::Anvil::new().chain_id(1))
                 .expect("anvil should start");
             let provider = build_provider(&anvil.endpoint()).expect("provider for anvil");
             for &(address, code) in codes {
@@ -3302,6 +3612,47 @@ mod tests {
                     .map(|a| a.runtime_bytecode.as_slice()),
                 Some(CODE.as_slice())
             );
+        }
+
+        /// Equal code says nothing about names and comments. Only a hash of the
+        /// sources in the metadata section does, and solc can leave it out.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn verified_source_of_code_without_a_metadata_hash_is_a_partial_match() {
+            // `{"solc": 0.8.28}`, as with `bytecodeHash: none`, and no section.
+            let without_hash =
+                separated(&[0xa1, 0x64, b's', b'o', b'l', b'c', 0x43, 0, 8, 28, 0, 10]);
+            for (n, section) in [(0x61u8, without_hash), (0x62, Vec::new())] {
+                let address = Address::from([n; 20]);
+                let deployed = [CODE.as_slice(), &section].concat();
+                let (anvil, block) = chain_with_code(address, &deployed).await;
+                let provider = build_provider(&anvil.endpoint()).expect("provider for anvil");
+                seed_recompile(anvil.chain_id(), address, CODE.to_vec(), section);
+                let options = OnchainOptions::new(anvil.endpoint(), TxHash::ZERO, PathBuf::new());
+                let mut registry = ContractRegistry::new();
+                let (outcome, listing) = resolve_source_for_address(
+                    &provider,
+                    address,
+                    anvil.chain_id(),
+                    block,
+                    &options,
+                    true,
+                    &mut registry,
+                )
+                .await;
+                assert_eq!(
+                    outcome.source_match(),
+                    Some(SourceMatch::Partial),
+                    "{outcome:?}"
+                );
+                let lookup = SourceLookup {
+                    address,
+                    outcome,
+                    disassembly_instructions: listing,
+                };
+                let (label, text) = source_note(&lookup).expect("a note");
+                assert_eq!(label, "SourceMatch");
+                assert!(text.contains("has no metadata hash"), "{text}");
+            }
         }
 
         #[tokio::test(flavor = "multi_thread")]

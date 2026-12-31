@@ -77,6 +77,21 @@ if ($env:Path -notlike "*$solcDir*") {
     $env:Path = "$solcDir;$($env:Path)"
 }
 
+# solc 0.8.19 -- one test needs a compiler whose combined-json has no source
+# ids. It stays off PATH; the test finds it through SOLC_0_8_19.
+$oldSolcVersion = "0.8.19"
+$oldSolcDir = Join-Path $devDepsRoot "solc\$oldSolcVersion"
+$oldSolcExe = Join-Path $oldSolcDir "solc.exe"
+if (-not (Test-Path $oldSolcExe)) {
+    Write-Host "Installing solc $oldSolcVersion..."
+    New-Item -ItemType Directory -Force -Path $oldSolcDir | Out-Null
+    Invoke-WebRequest -Uri "https://github.com/ethereum/solidity/releases/download/v$oldSolcVersion/solc-windows.exe" -OutFile $oldSolcExe
+    if ((& $oldSolcExe --version 2>&1) -notmatch [regex]::Escape($oldSolcVersion)) {
+        throw "solc $oldSolcVersion self-check failed"
+    }
+}
+$env:SOLC_0_8_19 = $oldSolcExe
+
 # Foundry -- the `stable` channel (anvil/cast/forge/chisel).  The dev shell
 # pins foundry 1.1.0+; the prebuilt `stable` zip currently ships 1.5.x.
 $foundryDir = Join-Path $devDepsRoot "foundry\stable"

@@ -38,8 +38,52 @@
             })
           else
             pkgs.direnv;
+        # A test needs a compiler from before 0.8.20, whose combined-json has no
+        # source ids. Upstream has no arm64 binaries of that age, so those come
+        # from the two builds that Foundry's own compiler manager (svm) installs.
+        solcWithoutSourceIds =
+          let
+            version = "0.8.19";
+            builds = {
+              x86_64-linux = {
+                url = "https://binaries.soliditylang.org/linux-amd64/solc-linux-amd64-v0.8.19+commit.7dd6d404";
+                sha256 = "7a5c1d3dc9a8eba62bb2ec37192c9178ae5fe8a54a56e5573fd3c9c17cd9eb48";
+              };
+              aarch64-linux = {
+                url = "https://raw.githubusercontent.com/nikitastupin/solc/2287d4326237172acf91ce42fd7ec18a67b7f512/linux/aarch64/solc-v0.8.19";
+                sha256 = "e5c06bf72eda1a50fd7f91eb3d717f0a4bd9b0c01257c3e7ca905fc073aca5f1";
+              };
+              x86_64-darwin = {
+                url = "https://binaries.soliditylang.org/macosx-amd64/solc-macosx-amd64-v0.8.19+commit.7dd6d404";
+                sha256 = "38c8523ab67e0b3e21c48189d6bfb99ad6879b9ce02e0d802ec8be598bb2622d";
+              };
+              aarch64-darwin = {
+                url = "https://raw.githubusercontent.com/alloy-rs/solc-builds/e4b80d33bc4d015b2fc3583e217fbf248b2014e1/macosx/aarch64/solc-v0.8.19";
+                sha256 = "49e1ae5534cd0e5d47a7c0fb8febe645bb02c1c2d509263342afbb042a0df7ae";
+              };
+            };
+          in
+          pkgs.stdenv.mkDerivation {
+            pname = "solc-without-source-ids";
+            inherit version;
+            src = pkgs.fetchurl (builds.${system} // { name = "solc-${version}"; });
+            dontUnpack = true;
+            dontStrip = true;
+            nativeBuildInputs = pkgs.lib.optionals pkgs.stdenv.isLinux [ pkgs.autoPatchelfHook ];
+            buildInputs = pkgs.lib.optionals pkgs.stdenv.isLinux [ pkgs.stdenv.cc.cc.lib ];
+            installPhase = ''
+              runHook preInstall
+              install -Dm755 "$src" "$out/bin/solc"
+              runHook postInstall
+            '';
+            doInstallCheck = true;
+            installCheckPhase = ''
+              "$out/bin/solc" --version | grep -F "${version}"
+            '';
+          };
       in
       {
+        packages.solc-without-source-ids = solcWithoutSourceIds;
         packages.ci-checkout-git = pkgs.git;
         packages.ci-provision-git = pkgs.writeShellScriptBin "git" ''
           exec ${pkgs.python3}/bin/python3 -B -I ${./nix/ci-provision-git.py} \
@@ -75,6 +119,9 @@
             EVM_CI_GIT = "${pkgs.git}/bin/git";
             EVM_CI_DIRENV = "${ciDirenv}/bin/direnv";
             EVM_CI_PYTHON = "${pkgs.python3}/bin/python3";
+
+            # The older compiler of tests/test_multi_source_review.rs.
+            SOLC_0_8_19 = "${solcWithoutSourceIds}/bin/solc";
 
             # `repro.nim` declares `zstd-dev` (zstd.h and libzstd for the
             # ct-print decoder edge). With `--tool-provisioning=path`, which

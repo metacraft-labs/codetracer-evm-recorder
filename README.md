@@ -29,17 +29,35 @@ cargo build
 Record a trace from a Solidity source file:
 
 ```bash
-codetracer-evm-recorder record <solidity-file> --out-dir <dir> [--function <name>]
+codetracer-evm-recorder record <solidity-file> --out-dir <dir> [--function <name|signature>] [--contract <name|file:Name>]
 # Produces a CTFS .ct bundle in <dir>.
-# --function selects the entry point to trace (defaults to `run`, or the first
-# non-constructor function if `run` is not present).
+# --function selects the entry point to trace. Pass a bare name (`compute`)
+# or a full signature (`pick(uint256)`) to choose an overload. When omitted,
+# the recorder defaults to `run`, or the first non-constructor function if
+# `run` is not present. An unknown or overloaded `--function` is an error
+# that lists the available functions or matching signatures.
+# --contract selects which deployable contract to record when the source
+# file contains more than one. Interfaces, libraries, and abstract
+# contracts are not deployable. When omitted, the recorder uses the
+# contract named like the file, or the only deployable contract. A unique
+# bare name still works; when two files declare the same name, pass
+# `--contract file:Name`.
 ```
 
-Replay an on-chain transaction:
+Record a transaction that is already on a chain:
 
 ```bash
-codetracer-evm-recorder replay <tx-hash> --out-dir <dir>
+codetracer-evm-recorder trace-onchain <tx-hash> --rpc-url <url> --out-dir <dir>
 ```
+
+Verified sources come from Sourcify. For a transaction on a local node, name the project that holds the contracts:
+
+```bash
+codetracer-evm-recorder trace-onchain <tx-hash> --rpc-url http://127.0.0.1:8545 \
+  --local-sources <path> --out-dir <dir>
+```
+
+`<path>` is a Foundry or Hardhat project that has been built, a standard-JSON compiler input or build-info file, or a folder or `.sol` file that solc compiles with its default settings. Each address is matched by its deployed code alone, so names and addresses need not be given. When no contract, or more than one, has the deployed code, the report says so and that address is recorded as EVM opcodes. Sourcify is not contacted.
 
 > **Deprecated:** `--trace-dir` is still accepted as a legacy alias for `--out-dir` so existing scripts keep working. It emits a one-line stderr deprecation note (`warning: --trace-dir is deprecated, use --out-dir`) and will be removed in a future release. New callers should use `--out-dir` / `-o`.
 
@@ -67,6 +85,7 @@ The recorder is organized into the following modules:
 - `contract_registry.rs` — deployed contract address tracking
 - `storage_layout.rs` — contract storage layout resolution
 - `source_fetcher.rs` — verified source code retrieval for on-chain contracts
+- `local_sources.rs` — matching a local project's contracts with deployed code
 - `trace_fetcher.rs` — remote trace data retrieval for replay
 - `replay.rs` — on-chain transaction replay
 - `anvil_node.rs` — starting the local Anvil node for `record` and the tests

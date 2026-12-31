@@ -43,6 +43,14 @@ pub struct ContractArtifacts {
     pub source_match: Option<SourceMatch>,
 }
 
+impl ContractArtifacts {
+    /// The source line of the instruction at `pc`, if it has one.
+    pub fn location(&self, pc: usize) -> Option<crate::source_map::SourceLocation> {
+        let contents: Vec<&str> = self.source_contents.iter().map(String::as_str).collect();
+        self.source_map.resolve_pc(pc, &self.pc_to_idx, &contents)
+    }
+}
+
 /// How a recompile of verified source compares with the code deployed at its address, as
 /// recorded with the artifacts registered for that address and in the run's ledger.
 ///
@@ -51,10 +59,10 @@ pub struct ContractArtifacts {
 #[serde(rename_all = "kebab-case")]
 pub enum SourceMatch {
     /// The deployed code is the recompile byte for byte, its metadata section included
-    /// (immutable values masked).
+    /// (immutable values masked), and that section has a hash of the sources.
     Full,
     /// The deployed code is the recompile except for the hash values in its metadata
-    /// section.
+    /// section, or has no such hash.
     Partial,
     /// The recompile does not describe the deployed code, and was registered anyway because
     /// the caller asked to keep mismatches. Its source lines may be wrong.
@@ -98,12 +106,18 @@ pub struct DelegateCallView<'a> {
 
 /// Maps contract addresses to their compilation artifacts.
 ///
-/// Also supports a *default* address used as a fallback when an exact address
-/// match is not found (typically the main/entry-point contract).
+/// An address that is not registered has none. There is no fallback: the lines
+/// of another contract would look like steps that ran.
 pub struct ContractRegistry {
     contracts: HashMap<Address, ContractArtifacts>,
-    /// Address used as fallback when the exact address is unknown.
-    default_address: Option<Address>,
+    /// Keys of constructor frames by the step that creates the contract.
+    creations: HashMap<usize, Address>,
+    /// What the traced transaction itself put at an address, in order: the
+    /// step and the key of the artifacts from then on. `None` when nothing is
+    /// there any more, because the call that created it failed.
+    deployments: HashMap<Address, Vec<(usize, Option<Address>)>>,
+    /// Why there are no artifacts for a key, in words for the user.
+    unknown: HashMap<Address, String>,
 }
 
 impl ContractRegistry {
@@ -111,7 +125,9 @@ impl ContractRegistry {
     pub fn new() -> Self {
         Self {
             contracts: HashMap::new(),
-            default_address: None,
+            creations: HashMap::new(),
+            deployments: HashMap::new(),
+            unknown: HashMap::new(),
         }
     }
 
@@ -120,34 +136,132 @@ impl ContractRegistry {
         self.contracts.insert(address, artifacts);
     }
 
-    /// Set the default contract address.
+    /// Register the artifacts of the constructor that the CREATE or CREATE2 at
+    /// step `step` runs, under `key`.
     ///
-    /// The default is used by [`get`] when no entry exists for the requested
-    /// address.  This is typically set to the main contract being traced.
-    pub fn set_default(&mut self, address: Address) {
-        self.default_address = Some(address);
+    /// The code alone is not always enough to find them: two contracts can have
+    /// the same one.
+    pub fn register_creation(
+        &mut self,
+        step: usize,
+        key: Address,
+        artifacts: Result<ContractArtifacts, Option<String>>,
+    ) {
+        self.insert(key, artifacts);
+        self.creations.insert(step, key);
     }
 
-    /// Look up artifacts for `address`, falling back to the default.
+    /// Register artifacts, or why there are none, if there is something to say.
+    fn insert(&mut self, key: Address, artifacts: Result<ContractArtifacts, Option<String>>) {
+        match artifacts {
+            Ok(artifacts) => {
+                self.contracts.insert(key, artifacts);
+            }
+            Err(Some(reason)) => self.register_unknown(key, reason),
+            Err(None) => {}
+        }
+    }
+
+    /// Say why the source of the contract at `address` is not known. The
+    /// recording shows it for each call.
+    pub fn register_unknown(&mut self, address: Address, reason: String) {
+        self.unknown.insert(address, reason);
+    }
+
+    /// What [`Self::register_unknown`] was given for `key`.
+    pub fn unknown_reason(&self, key: &Address) -> Option<&str> {
+        self.unknown.get(key).map(String::as_str)
+    }
+
+    /// The storage layout of the contract that `key` names.
+    pub fn storage_layout(&self, key: &Address) -> Option<&StorageLayout> {
+        self.contracts.get(key)?.storage_layout.as_ref()
+    }
+
+    /// The contract created at `address` runs from step `step` on, with
+    /// `artifacts` if its source is known, or the reason why not.
     ///
-    /// Returns `None` only if neither `address` nor the default are registered.
+    /// One address can hold different contracts in one transaction. When a
+    /// call fails, the EVM also takes back the addresses it used, and the next
+    /// contract created gets the same one.
+    pub fn register_deployment(
+        &mut self,
+        step: usize,
+        address: Address,
+        artifacts: Result<ContractArtifacts, Option<String>>,
+    ) {
+        let key = self.other_code(step, address);
+        self.insert(key, artifacts);
+    }
+
+    /// From step `step` on, `address` runs other code than before. Returns the
+    /// key to register that code's artifacts under.
+    pub fn other_code(&mut self, step: usize, address: Address) -> Address {
+        let key = Address::from_word(alloy::primitives::keccak256(
+            format!("deployment at step {step}").as_bytes(),
+        ));
+        self.deployments
+            .entry(address)
+            .or_default()
+            .push((step, Some(key)));
+        key
+    }
+
+    /// The call that created the contract at `address` failed at step `step`,
+    /// so the contract is gone.
+    pub fn undo_deployment(&mut self, step: usize, address: Address) {
+        self.deployments
+            .entry(address)
+            .or_default()
+            .push((step, None));
+    }
+
+    /// Whether the traced transaction created a contract at `address`.
+    pub fn is_deployment(&self, address: &Address) -> bool {
+        self.deployments.contains_key(address)
+    }
+
+    /// The key to look up artifacts with for the code that `address` runs at
+    /// step `step`. This is `address` itself unless the traced transaction
+    /// created the contract.
+    pub fn code_key(&self, step: usize, address: Address) -> Address {
+        self.deployments
+            .get(&address)
+            .and_then(|all| all.iter().rfind(|(from, _)| *from <= step))
+            .and_then(|(_, key)| *key)
+            .unwrap_or(address)
+    }
+
+    /// The key that [`Self::register_creation`] was given for `step`.
+    pub fn creation_key(&self, step: usize) -> Option<Address> {
+        self.creations.get(&step).copied()
+    }
+
+    /// Look up the artifacts registered for `address`.
     pub fn get(&self, address: &Address) -> Option<&ContractArtifacts> {
-        if let Some(a) = self.contracts.get(address) {
-            return Some(a);
-        }
-        if let Some(ref default_addr) = self.default_address {
-            return self.contracts.get(default_addr);
-        }
-        None
+        self.contracts.get(address)
     }
 
-    /// Mutably look up artifacts registered for EXACTLY `address`.
-    ///
-    /// Unlike [`Self::get`] this does not fall back to the default, because
-    /// its callers edit one address's artifacts in place — the on-chain
-    /// route rewrites `source_paths` after materialising the recovered
-    /// sources into the trace directory — and editing the default's
-    /// artifacts under another address's name would corrupt both.
+    /// Every registered address with its artifacts, in no particular order.
+    pub fn iter(&self) -> impl Iterator<Item = (&Address, &ContractArtifacts)> {
+        self.contracts.iter()
+    }
+
+    /// The contracts that the traced transaction created and that are there
+    /// after it, with their artifacts.
+    pub fn into_deployed(mut self) -> Vec<(Address, ContractArtifacts)> {
+        self.deployments
+            .into_iter()
+            .filter_map(|(address, all)| {
+                let key = all.last()?.1?;
+                Some((address, self.contracts.remove(&key)?))
+            })
+            .collect()
+    }
+
+    /// Mutably look up the artifacts registered for `address`. The on-chain
+    /// route rewrites `source_paths` after materialising the recovered sources
+    /// into the trace directory.
     pub fn get_mut(&mut self, address: &Address) -> Option<&mut ContractArtifacts> {
         self.contracts.get_mut(address)
     }
@@ -243,7 +357,6 @@ mod tests {
         let mut registry = ContractRegistry::new();
         registry.register(addr_a, make_artifacts("ContractA"));
         registry.register(addr_b, make_artifacts("ContractB"));
-        registry.set_default(addr_a);
 
         // Exact lookup
         assert_eq!(
@@ -255,11 +368,8 @@ mod tests {
             Some(&"ContractB".to_string())
         );
 
-        // Unknown address falls back to default (ContractA)
-        assert_eq!(
-            registry.get(&addr_unknown).map(|a| &a.name),
-            Some(&"ContractA".to_string())
-        );
+        // An unknown address has no artifacts, never those of another one.
+        assert!(registry.get(&addr_unknown).is_none());
     }
 
     #[test]

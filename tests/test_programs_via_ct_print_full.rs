@@ -321,6 +321,22 @@ fn observed_step_lines(doc: &serde_json::Value) -> Vec<i64> {
     out
 }
 
+/// Decode every step as `(path, line)`, preserving emission order.
+fn observed_step_path_lines(doc: &serde_json::Value) -> Vec<(String, i64)> {
+    let mut out = Vec::new();
+    for ev in doc["events"].as_array().expect("events array") {
+        if ev["kind"] != "step" {
+            continue;
+        }
+        let path = ev["path"].as_str().unwrap_or("").to_string();
+        let line = ev["line"]
+            .as_i64()
+            .expect("line must be present on step events");
+        out.push((path, line));
+    }
+    out
+}
+
 /// Decode the call-entry sequence as a vector of function names.
 /// Function names that are absent (`function` is `null`) appear as the
 /// empty string so the test can still assert ordering.
@@ -402,7 +418,7 @@ fn assert_step_value_kinds_eq(doc: &serde_json::Value, expected: &[&str]) {
 /// Decode every observed `(varname, formatted_value)` pair from step events,
 /// in emission order.  Used to assert exact decoded values for storage
 /// writes: small integers decode as `Int` (decimal string), and non-integer /
-/// wide values decode as `Raw` (`0x...`).
+/// wide values decode as `Raw` (`0x...`). Bool locals decode as `Bool`.
 fn observed_step_var_pairs(doc: &serde_json::Value) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for ev in doc["events"].as_array().expect("events array") {
@@ -423,8 +439,12 @@ fn observed_step_var_pairs(doc: &serde_json::Value) -> Vec<(String, String)> {
                     .as_str()
                     .unwrap_or_else(|| panic!("Raw var `{name}` missing `r`: {}", v["value"]))
                     .to_string(),
+                "Bool" => v["value"]["text"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("Bool var `{name}` missing `text`: {}", v["value"]))
+                    .to_string(),
                 other => panic!(
-                    "step var `{name}` must decode as Int or Raw; got {other}: {}",
+                    "step var `{name}` must decode as Int, Bool or Raw; got {other}: {}",
                     v["value"]
                 ),
             };
@@ -765,12 +785,10 @@ fn test_control_flow_via_ct_print_full() {
     );
 
     // --- value variants ---
-    // Locals (`flag`, `branchVal`, `whileSum`, `counter`, `forSum`,
-    // `i`, `total`) are u256 stack values that fit in i64 → emitted
-    // as `ValueRecord::Int`.  Storage `result` and the carried-
-    // forward storage cache stay `ValueRecord::Raw` (keeps the
-    // `observed_step_var_pairs` storage-hex check honest).
-    assert_step_value_kinds_eq(&doc, &["Int", "Raw"]);
+    // Locals (`branchVal`, `whileSum`, `counter`, `forSum`, `i`,
+    // `total`) are u256 stack values that fit in i64 → emitted as
+    // `ValueRecord::Int`, like storage `result`; `flag` is a `Bool`.
+    assert_step_value_kinds_eq(&doc, &["Bool", "Int"]);
 
     // --- io / event emission ---
     // Exactly one Done(uint256) event → one EvmEvent line in the
@@ -1348,14 +1366,18 @@ fn test_events_test_via_ct_print_full() {
 
     assert_eq!(ios[1].0, "EvmEvent");
     assert!(
-        ios[1].1.contains(", 0x7"),
+        ios[1]
+            .1
+            .contains(", 0x0000000000000000000000000000000000000000000000000000000000000007"),
         "Tagged(7) must include indexed arg `7` as topic1; got {}",
         ios[1].1
     );
 
     assert_eq!(ios[2].0, "EvmEvent");
     assert!(
-        ios[2].1.contains(", 0x7"),
+        ios[2]
+            .1
+            .contains(", 0x0000000000000000000000000000000000000000000000000000000000000007"),
         "Payload(7, 42) must include indexed arg `7` as topic1; got {}",
         ios[2].1
     );
@@ -1473,11 +1495,9 @@ fn test_require_revert_happy_path_via_ct_print_full() {
     );
 
     // --- value variants ---
-    // The local `v` (uint256, value 7) and the `safe(bool flag)`
-    // parameter `flag` (bool, value 1) both surface as `Int` (small
-    // u256 values fitting in i64); the storage carry-forward of
-    // `stored` stays `Raw`.
-    assert_step_value_kinds_eq(&doc, &["Int", "Raw"]);
+    // The local `v` (uint256, value 7) and `stored` surface as `Int`,
+    // the `safe(bool flag)` parameter `flag` as `Bool`.
+    assert_step_value_kinds_eq(&doc, &["Bool", "Int"]);
 
     // --- io ---
     let ios = observed_io_events(&doc);
@@ -1777,7 +1797,9 @@ fn test_indexed_events_via_ct_print_full() {
     //   topic1 = 11 (the indexed `a` argument)
     //   no non-indexed data.
     assert_eq!(
-        ios[1].1, "0x8d1f4ee7ac5aa25617e41b452f9e33c81aa6950c0ad52c609e42355dafb596b9, 0xb",
+        ios[1].1,
+        "0x8d1f4ee7ac5aa25617e41b452f9e33c81aa6950c0ad52c609e42355dafb596b9, \
+         0x000000000000000000000000000000000000000000000000000000000000000b",
         "Single(11) shape mismatch"
     );
 
@@ -1786,7 +1808,9 @@ fn test_indexed_events_via_ct_print_full() {
     assert_eq!(
         ios[2].1,
         "0x22944024670f063b4ba964df7cc6527de38ec3cd58dd963433e8d3dd50d15001, \
-         0xaa, 0xbb, 0x00000000000000000000000000000000000000000000000000000000000000de",
+         0x00000000000000000000000000000000000000000000000000000000000000aa, \
+         0x00000000000000000000000000000000000000000000000000000000000000bb, \
+         0x00000000000000000000000000000000000000000000000000000000000000de",
         "Pair(0xAA,0xBB,222) shape mismatch"
     );
 
@@ -1797,7 +1821,9 @@ fn test_indexed_events_via_ct_print_full() {
     assert_eq!(
         ios[3].1,
         "0x151a34ec26ca9f8b2b05116e40552c6f3374ee16f46052d7615e1683d1718238, \
-         0x1, 0x2, 0x3, \
+         0x0000000000000000000000000000000000000000000000000000000000000001, \
+         0x0000000000000000000000000000000000000000000000000000000000000002, \
+         0x0000000000000000000000000000000000000000000000000000000000000003, \
          0x00000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000004deadbeef00000000000000000000000000000000000000000000000000000000",
         "Quad(1,2,3,hex\"deadbeef\") shape mismatch (LOG4 with dynamic-bytes data)"
     );
@@ -1881,7 +1907,8 @@ fn test_erc20_via_ct_print_full() {
     //   data   = 1000 = 0x3e8 (non-indexed `value`)
     assert!(
         ios[0].1.starts_with(
-            "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef, 0x0, "
+            "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef, \
+             0x0000000000000000000000000000000000000000000000000000000000000000, "
         ),
         "Transfer(0, this, 1000) must carry the canonical ERC-20 Transfer topic0 + from=0; got {}",
         ios[0].1
@@ -1904,7 +1931,9 @@ fn test_erc20_via_ct_print_full() {
         ios[1].1
     );
     assert!(
-        ios[1].1.contains(", 0xbeef, "),
+        ios[1]
+            .1
+            .contains(", 0x000000000000000000000000000000000000000000000000000000000000beef, "),
         "Approval must carry spender=0xbeef as topic2; got {}",
         ios[1].1
     );
@@ -1926,7 +1955,9 @@ fn test_erc20_via_ct_print_full() {
         ios[2].1
     );
     assert!(
-        ios[2].1.contains(", 0xcafe, "),
+        ios[2]
+            .1
+            .contains(", 0x000000000000000000000000000000000000000000000000000000000000cafe, "),
         "Transfer must carry recipient=0xcafe as topic2; got {}",
         ios[2].1
     );
@@ -2038,6 +2069,12 @@ fn test_delegate_call_via_ct_print_full() {
     // tree's root that `start` registers first
     // (trace-events.md, "Recorder Integration — Starting a Recording").
     assert_eq!(counts["functions"].as_u64(), Some(4), "functions count");
+    assert_eq!(
+        observed_step_lines(&doc).len() as u64,
+        18,
+        "steps count (deduped by line)"
+    );
+    assert_eq!(counts["calls"].as_u64(), Some(5), "calls count");
     // Exactly one io_event: `emit Result(stored)` at the end of run().
     assert_eq!(counts["io_events"].as_u64(), Some(1), "io_events count");
 
@@ -2057,6 +2094,17 @@ fn test_delegate_call_via_ct_print_full() {
         "function table must contain `external_call_depth_2` (the cross-contract \
          placeholder emitted for the CREATE+DELEGATECALL pair); got {functions:?}"
     );
+    assert!(
+        functions.contains(&"setStored"),
+        "DELEGATECALL must resolve Impl.setStored from Impl's source map; got {functions:?}"
+    );
+    let lines = observed_step_lines(&doc);
+    for want in [27, 30, 31] {
+        assert!(
+            lines.contains(&want),
+            "Impl constructor / setStored lines must appear; wanted {want}, got {lines:?}"
+        );
+    }
 
     // --- varnames: must include the proxy's `stored` slot ---
     // The DELEGATECALL writes slot 0 in this contract's storage, so
@@ -2069,7 +2117,7 @@ fn test_delegate_call_via_ct_print_full() {
         .iter()
         .filter_map(|v| v.as_str())
         .collect();
-    for want in ["i", "impl", "data", "ok", "stored"] {
+    for want in ["i", "impl", "data", "ok", "v", "stored"] {
         assert!(
             varnames.contains(&want),
             "varnames must contain `{want}`; got {varnames:?}"
@@ -3208,7 +3256,7 @@ fn test_payable_deposit_via_ct_print_full() {
     // newBalance=100 (0x64), each padded to a 32-byte slot.
     assert_eq!(
         ios[0].1,
-        "0x6da3309189fa49284f335d2c2bcb4cb0b8ad2a59ad92a9bdebeeb8f1ceba511, \
+        "0x06da3309189fa49284f335d2c2bcb4cb0b8ad2a59ad92a9bdebeeb8f1ceba511, \
          0x00000000000000000000000000000000000000000000000000000000000000640000000000000000000000000000000000000000000000000000000000000064",
         "Deposited(amount=100, newBalance=100) must encode both args (0x64 each)"
     );
@@ -3438,11 +3486,9 @@ fn test_visibility_via_ct_print_full() {
     );
 
     // --- value variants ---
-    // Locals (`a`, `b`, `c`, `d`, `total`) decode to `Int`; storage
-    // carry-forward (none in this fixture, but the recorder still
-    // emits `Raw` placeholders for the storage-state cache) shows up
-    // as `Raw`.
-    assert_step_value_kinds_eq(&doc, &["Int", "Raw"]);
+    // Locals (`a`, `b`, `c`, `d`, `total`) are all uint256 with small
+    // values, so nothing but `Int` may appear.
+    assert_step_value_kinds_eq(&doc, &["Int"]);
 
     // --- call sequence: pin EXTERNAL-vs-INTERNAL placement ---
     // Each `this.*` invocation is an external call, inside which the
@@ -3585,8 +3631,9 @@ fn test_receive_fallback_receive_path_via_ct_print_full() {
         .collect();
     assert_eq!(
         varnames,
-        vec!["ok", "receivedCount", "lastValue"],
-        "varnames — call-result bool + the two storage slots `receive()` writes"
+        vec!["receivedCount", "lastValue", "ok"],
+        "varnames — the two storage slots `receive()` writes, then the \
+         call-result bool, which is set when the call has returned"
     );
 
     // --- exact step-line sequence ---
@@ -3622,10 +3669,9 @@ fn test_receive_fallback_receive_path_via_ct_print_full() {
     );
 
     // --- value variants ---
-    // `(bool ok, )` decodes as `Raw` (destructuring-tuple slot), while
-    // storage carry-forward for `receivedCount` / `lastValue` decodes as
-    // `Int`.
-    assert_step_value_kinds_eq(&doc, &["Int", "Raw"]);
+    // `(bool ok, )` decodes as `Bool`, while storage carry-forward for
+    // `receivedCount` / `lastValue` decodes as `Int`.
+    assert_step_value_kinds_eq(&doc, &["Bool", "Int"]);
 
     // --- call sequence: exactly one external CALL ---
     let entries = observed_call_entry_funcs(&doc);
@@ -3743,8 +3789,9 @@ fn test_receive_fallback_fallback_path_via_ct_print_full() {
         .collect();
     assert_eq!(
         varnames,
-        vec!["ok", "fallbackCount", "lastDataLen"],
-        "varnames — `ok` + the two storage slots fallback() writes"
+        vec!["fallbackCount", "lastDataLen", "ok"],
+        "varnames — the two storage slots fallback() writes, then `ok`, \
+         which is set when the call has returned"
     );
 
     // --- exact step-line sequence: inner frame visits 44..46 (fallback body) ---
@@ -4034,23 +4081,19 @@ fn test_interface_via_ct_print_full() {
     // One function more than the program declares: `<toplevel>`, the call
     // tree's root that `start` registers first
     // (trace-events.md, "Recorder Integration — Starting a Recording").
-    assert_eq!(counts["functions"].as_u64(), Some(3), "functions count");
+    assert_eq!(counts["functions"].as_u64(), Some(5), "functions count");
     assert_eq!(
         observed_step_lines(&doc).len() as u64,
-        24,
+        29,
         "steps count (deduped by line)"
     );
-    // Calls, in entry order:    `<toplevel>`, `run`,
-    // `external_call_depth_2`, `run`,    `external_call_depth_2`, `run`,
-    // `external_call_depth_2`, `run`. In this contract's own code only real
-    // calls are frames: the entry point has its own frame beneath
-    // `<toplevel>`, and jumps into compiler-generated helpers are not
-    // calls.  The frames at depth 2 and below are KNOWN WRONG: the recorder
-    // reads another contract's bytecode through this contract's source map,
-    // so jumps there are misattributed (`run`, `fn_at_*`).  `<toplevel>` is
-    // the call tree's root that `start` opens at depth 0 (trace-events.md,
-    // "Recorder Integration — Starting a Recording").
-    assert_eq!(counts["calls"].as_u64(), Some(8), "calls count");
+    // Calls, in entry order: `<toplevel>`, `run`,
+    // `external_call_depth_2` (CREATE Token),
+    // `external_call_depth_2` + `Token.transfer`,
+    // `external_call_depth_2` + `Token.balanceOf`.
+    // Inner frames use Token's source map, so the constructor and the
+    // two Token functions appear on Token's lines.
+    assert_eq!(counts["calls"].as_u64(), Some(7), "calls count");
     // EXACTLY two io_events: the `Transfer(from, to, 7)` event from
     // the inner `token.transfer(...)` call AND the consumer's own
     // `Done(7)` event.
@@ -4072,10 +4115,25 @@ fn test_interface_via_ct_print_full() {
     // (trace-events.md, "Recorder Integration — Starting a Recording").
     assert_eq!(
         functions,
-        vec!["<toplevel>", "run", "external_call_depth_2"],
-        "function table — entry-point first, then dispatcher orphans \
-         interleaved with the EXTERNAL-call placeholder"
+        vec![
+            "<toplevel>",
+            "run",
+            "external_call_depth_2",
+            "Token.transfer",
+            "Token.balanceOf"
+        ],
+        "function table — entry-point, EXTERNAL-call placeholder, then \
+         Token.transfer and Token.balanceOf resolved from Token's AST"
     );
+
+    let lines = observed_step_lines(&doc);
+    for want in [56, 64, 65, 66, 69, 70, 73, 74, 75, 76, 77] {
+        assert!(
+            lines.contains(&want),
+            "Token constructor / transfer / balanceOf lines must appear; \
+             wanted {want}, got {lines:?}"
+        );
+    }
 
     // --- exactly three external_call_depth_2 entries ---
     // The structural invariant: `new Token()`, `t.transfer(...)`,
@@ -4120,7 +4178,8 @@ fn test_interface_via_ct_print_full() {
     // Token, hence the holder of the initial 1000 tokens).
     let expected_transfer = format!(
         "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef, \
-         0x{}, 0xbeef, \
+         0x{:0>64}, \
+         0x000000000000000000000000000000000000000000000000000000000000beef, \
          0x0000000000000000000000000000000000000000000000000000000000000007",
         TOKEN_ADDR_LOWER
     );
@@ -4382,12 +4441,9 @@ fn test_keccak_via_ct_print_full() {
 
     const H1: &str = "beced09521047d05b8960b7e7bcc1d1292cf3e4b2a6b63f48335cbde5f7545d2";
     const H2: &str = "e90b7bceb6e7df5418fb78d8ee546e97c83a08bbccc01a0644d599ccd2a7c2e0";
-    // Note: the recorder formats topic0 via `format!("0x{:x}", U256)`,
-    // which strips leading zero nibbles — the canonical
-    // keccak256("Hashed(bytes32,bytes32)") starts with `0x0527...`,
-    // but the recorder's hex formatter drops the leading zero, so
-    // the surface form is `0x527...` (63 hex chars after `0x`).
-    const HASHED_TOPIC0: &str = "0x52723bfc378b13e4afbc27d9c8e03570cfe180387bf67b878454203619ca597";
+    // keccak256("Hashed(bytes32,bytes32)") starts with a zero digit.
+    const HASHED_TOPIC0: &str =
+        "0x052723bfc378b13e4afbc27d9c8e03570cfe180387bf67b878454203619ca597";
     let expected = format!("{}, 0x{}{}", HASHED_TOPIC0, H1, H2);
     assert_eq!(
         ios[0].1, expected,
@@ -4732,29 +4788,20 @@ fn test_function_pointer_via_ct_print_full() {
     // One function more than the program declares: `<toplevel>`, the call
     // tree's root that `start` registers first
     // (trace-events.md, "Recorder Integration — Starting a Recording").
-    assert_eq!(counts["functions"].as_u64(), Some(5), "functions count");
+    assert_eq!(counts["functions"].as_u64(), Some(4), "functions count");
     assert_eq!(
         observed_step_lines(&doc).len() as u64,
-        40,
+        16,
         "steps count (deduped by line)"
     );
-    // Calls, in entry order:    `<toplevel>`, `run`,
-    // `external_call_depth_2`, `external_call_depth_2`,    `fn_at_0:31`,
-    // `run`, `fn_at_0:31`, `run`, `run`, `run`, `run`,    `fn_at_0:32`,
-    // `run`, `run`. In this contract's own code only real calls are frames:
-    // the entry point has its own frame beneath `<toplevel>`, and jumps
-    // into compiler-generated helpers are not calls.  The frames at depth 2
-    // and below are KNOWN WRONG: the recorder reads another contract's
-    // bytecode through this contract's source map, so jumps there are
-    // misattributed (`run`, `fn_at_*`).  `<toplevel>` is the call tree's
-    // root that `start` opens at depth 0 (trace-events.md, "Recorder
-    // Integration — Starting a Recording").
-    assert_eq!(counts["calls"].as_u64(), Some(14), "calls count");
+    // Calls, in entry order: `<toplevel>`, `run`,
+    // `external_call_depth_2` (`new Target()`),
+    // `external_call_depth_2` + `square` (`f(7)`).
+    assert_eq!(counts["calls"].as_u64(), Some(5), "calls count");
     assert_eq!(
         counts["varnames"].as_u64(),
-        Some(3),
-        "varnames — `target` (storage), `f` (storage function pointer), \
-         `v` (local result)"
+        Some(4),
+        "varnames — `target`, `f`, `v`, and Target.square's parameter `x`"
     );
     assert_eq!(counts["io_events"].as_u64(), Some(1), "io_events count");
 
@@ -4770,17 +4817,9 @@ fn test_function_pointer_via_ct_print_full() {
     // (trace-events.md, "Recorder Integration — Starting a Recording").
     assert_eq!(
         functions,
-        vec![
-            "<toplevel>",
-            "run",
-            "external_call_depth_2",
-            "fn_at_0:31",
-            "fn_at_0:32"
-        ],
-        "function table — entry-point + dispatcher orphans + the \
-         EXTERNAL CALL placeholder (registered once, reused for both \
-         the `new Target()` constructor call and the `f(7)` pointer \
-         invocation)"
+        vec!["<toplevel>", "run", "external_call_depth_2", "square"],
+        "function table — entry-point + EXTERNAL CALL placeholder + \
+         Target.square resolved from Target's source map"
     );
 
     // --- varnames ---
@@ -4792,9 +4831,10 @@ fn test_function_pointer_via_ct_print_full() {
         .collect();
     assert_eq!(
         varnames,
-        vec!["target", "f", "v"],
+        vec!["target", "f", "x", "v"],
         "varnames — `target` (storage Target reference), `f` (storage \
-         function pointer slot), `v` (local result of f(7))"
+         function pointer slot), `x` (Target.square parameter), `v` \
+         (local result of f(7), set when the call has returned)"
     );
 
     // --- exactly TWO external_call_depth_2 entries ---
@@ -4862,28 +4902,22 @@ fn test_create2_via_ct_print_full() {
     // One function more than the program declares: `<toplevel>`, the call
     // tree's root that `start` registers first
     // (trace-events.md, "Recorder Integration — Starting a Recording").
-    assert_eq!(counts["functions"].as_u64(), Some(4), "functions count");
+    assert_eq!(counts["functions"].as_u64(), Some(3), "functions count");
     assert_eq!(
         observed_step_lines(&doc).len() as u64,
-        38,
+        22,
         "steps count (deduped by line)"
     );
-    // Calls, in entry order:    `<toplevel>`, `run`,
-    // `external_call_depth_2`, `fn_at_0:41`, `fn_at_0:41`,    `run`,
-    // `external_call_depth_2`, `fn_at_0:41`, `fn_at_0:41`, `run`. In this
-    // contract's own code only real calls are frames: the entry point has
-    // its own frame beneath `<toplevel>`, and jumps into compiler-generated
-    // helpers are not calls.  The frames at depth 2 and below are KNOWN
-    // WRONG: the recorder reads another contract's bytecode through this
-    // contract's source map, so jumps there are misattributed (`run`,
-    // `fn_at_*`).  `<toplevel>` is the call tree's root that `start` opens
-    // at depth 0 (trace-events.md, "Recorder Integration — Starting a
-    // Recording").
-    assert_eq!(counts["calls"].as_u64(), Some(10), "calls count");
+    // Calls, in entry order: `<toplevel>`, `run`,
+    // `external_call_depth_2` (CREATE), `external_call_depth_2` (CREATE2).
+    // Constructor frames use Child's creation source map, so Child's
+    // lines appear instead of Create2's.
+    assert_eq!(counts["calls"].as_u64(), Some(4), "calls count");
     assert_eq!(
         counts["varnames"].as_u64(),
-        Some(5),
-        "varnames — `child1`, `c1`, `salt`, `child2`, `c2`"
+        Some(7),
+        "varnames — `v` (constructor parameter), `stored`, `child1`, \
+         `salt`, `child2`, `c1`, `c2`"
     );
     assert_eq!(counts["io_events"].as_u64(), Some(1), "io_events count");
 
@@ -4899,10 +4933,9 @@ fn test_create2_via_ct_print_full() {
     // (trace-events.md, "Recorder Integration — Starting a Recording").
     assert_eq!(
         functions,
-        vec!["<toplevel>", "run", "external_call_depth_2", "fn_at_0:41"],
-        "function table — entry-point + dispatcher orphans + the \
-         EXTERNAL CALL placeholder (registered once, reused for both \
-         CREATE and CREATE2 deployments)"
+        vec!["<toplevel>", "run", "external_call_depth_2"],
+        "function table — entry-point + the EXTERNAL CALL placeholder \
+         (registered once, reused for both CREATE and CREATE2)"
     );
 
     // --- varnames ---
@@ -4914,9 +4947,9 @@ fn test_create2_via_ct_print_full() {
         .collect();
     assert_eq!(
         varnames,
-        vec!["child1", "c1", "salt", "child2", "c2"],
-        "varnames — the two locals + storage carry-forwards in the \
-         declaration order"
+        vec!["v", "stored", "child1", "salt", "child2", "c1", "c2"],
+        "varnames — factory locals plus Child.stored written by each \
+         constructor"
     );
 
     // --- exactly TWO external_call_depth_2 entries ---
@@ -4962,12 +4995,10 @@ fn test_create2_via_ct_print_full() {
         ios[0].0, "EvmEvent",
         "Deployed event surfaces with io_kind EvmEvent"
     );
-    // topic0 = keccak256("Deployed(address,address)") — recorder
-    // strips the leading zero nibble via `format!("0x{:x}", U256)`,
-    // so the canonical hash `0x09e48d...` surfaces as `0x9e48d...`
-    // (63 hex chars after `0x`).
+    // topic0 = keccak256("Deployed(address,address)"), which starts
+    // with a zero digit.
     let expected = format!(
-        "0x9e48df7857bd0c1e0d31bb8a85d42cf1874817895f171c917f6ee2cea73ec20, \
+        "0x09e48df7857bd0c1e0d31bb8a85d42cf1874817895f171c917f6ee2cea73ec20, \
          0x000000000000000000000000{}000000000000000000000000{}",
         C1_CREATE_ADDR_LOWER, C2_CREATE2_ADDR_LOWER
     );
@@ -5562,23 +5593,16 @@ fn test_vyper_raw_call_via_ct_print_full() {
     // One function more than the program declares: `<toplevel>`, the call
     // tree's root that `start` registers first
     // (trace-events.md, "Recorder Integration — Starting a Recording").
-    assert_eq!(counts["functions"].as_u64(), Some(3), "functions count");
+    assert_eq!(counts["functions"].as_u64(), Some(4), "functions count");
     assert_eq!(
         observed_step_lines(&doc).len() as u64,
-        43,
+        18,
         "steps count (deduped by line)"
     );
-    // Calls, in entry order:    `<toplevel>`, `run`,
-    // `external_call_depth_2`, `external_call_depth_2`,    `run`, `run`,
-    // `run`, `run`, `run`. In this contract's own code only real calls are
-    // frames: the entry point has its own frame beneath `<toplevel>`, and
-    // jumps into compiler-generated helpers are not calls.  The frames at
-    // depth 2 and below are KNOWN WRONG: the recorder reads another
-    // contract's bytecode through this contract's source map, so jumps
-    // there are misattributed (`run`, `fn_at_*`).  `<toplevel>` is the call
-    // tree's root that `start` opens at depth 0 (trace-events.md, "Recorder
-    // Integration — Starting a Recording").
-    assert_eq!(counts["calls"].as_u64(), Some(9), "calls count");
+    // Calls, in entry order: `<toplevel>`, `run`,
+    // `external_call_depth_2` (CREATE Target),
+    // `external_call_depth_2` + `echo` (low-level CALL).
+    assert_eq!(counts["calls"].as_u64(), Some(5), "calls count");
     assert_eq!(
         counts["varnames"].as_u64(),
         Some(5),
@@ -5598,9 +5622,9 @@ fn test_vyper_raw_call_via_ct_print_full() {
     // (trace-events.md, "Recorder Integration — Starting a Recording").
     assert_eq!(
         functions,
-        vec!["<toplevel>", "run", "external_call_depth_2"],
+        vec!["<toplevel>", "run", "external_call_depth_2", "echo"],
         "function table -- entry-point + the EXTERNAL CALL placeholder \
-         + four dispatcher-orphan placeholders.  Crucially \
+         + Target.echo resolved from Target's source map.  Crucially \
          `external_call_depth_2` is registered ONCE and reused for \
          both the CREATE (`new Target()`) and the CALL \
          (`address(t).call(payload)`) opcodes"
@@ -5615,9 +5639,10 @@ fn test_vyper_raw_call_via_ct_print_full() {
         .collect();
     assert_eq!(
         varnames,
-        vec!["t", "payload", "ok", "retdata", "v"],
-        "varnames -- the five locals introduced by run() in declaration \
-         order"
+        vec!["t", "payload", "v", "retdata", "ok"],
+        "varnames -- in the order the variables are set: `v` is first \
+         the parameter of echo(), and the tuple stores `retdata` \
+         before `ok`"
     );
 
     // --- exactly TWO external_call_depth_2 entries ---
@@ -6099,15 +6124,13 @@ fn test_amm_pattern_via_ct_print_full() {
     // --- io: Swap(100, 91) ---
     // amountIn = 100 = 0x64; amountOut = 1000 - (1000*1000 / 1100) =
     // 1000 - 909 = 91 = 0x5b.  topic0 =
-    // keccak256("Swap(uint256,uint256)") -- the recorder's
-    // hex formatter strips the leading zero nibble, so the canonical
-    // `0x015fc8...` surfaces as `0x15fc8...` (63 hex chars after `0x`).
+    // keccak256("Swap(uint256,uint256)"), which starts with a zero digit.
     let ios = observed_io_events(&doc);
     assert_eq!(ios.len(), 1, "expected one Swap(uint256,uint256) event");
     assert_eq!(ios[0].0, "EvmEvent");
     assert_eq!(
         ios[0].1,
-        "0x15fc8ee969fd902d9ebd12a31c54446400a2b512a405366fe14defd6081d220, \
+        "0x015fc8ee969fd902d9ebd12a31c54446400a2b512a405366fe14defd6081d220, \
          0x0000000000000000000000000000000000000000000000000000000000000064000000000000000000000000000000000000000000000000000000000000005b",
         "Swap(100, 91) must encode the constant-product-formula \
          result amountIn=100 -> amountOut = 1000 - (1000*1000/1100) = 91"
@@ -6354,7 +6377,7 @@ fn test_lending_pattern_via_ct_print_full() {
     assert_eq!(
         ios[0].1,
         "0x90890809c654f11d6e72a28fa60149770a0d11ec6c92319d6ceb2bb0a4ea1a15, \
-         0x5fbdb2315678afecb367f032d93f642f64180aa3, \
+         0x0000000000000000000000005fbdb2315678afecb367f032d93f642f64180aa3, \
          0x00000000000000000000000000000000000000000000000000000000000003e800000000000000000000000000000000000000000000000000000000000003e8",
         "Deposit(this, 1000, 1000) must encode amount=0x3e8 and post-op balance=0x3e8"
     );
@@ -6363,7 +6386,7 @@ fn test_lending_pattern_via_ct_print_full() {
     assert_eq!(
         ios[1].1,
         "0xe1979fe4c35e0cef342fef5668e2c8e7a7e9f5d5d1ca8fee0ac6c427fa4153af, \
-         0x5fbdb2315678afecb367f032d93f642f64180aa3, \
+         0x0000000000000000000000005fbdb2315678afecb367f032d93f642f64180aa3, \
          0x00000000000000000000000000000000000000000000000000000000000001900000000000000000000000000000000000000000000000000000000000000190",
         "Borrow(this, 400, 400) must encode amount=0x190 and post-op balance=0x190"
     );
@@ -6372,7 +6395,7 @@ fn test_lending_pattern_via_ct_print_full() {
     assert_eq!(
         ios[2].1,
         "0x77c6871227e5d2dec8dadd5354f78453203e22e669cd0ec4c19d9a8c5edb31d0, \
-         0x5fbdb2315678afecb367f032d93f642f64180aa3, \
+         0x0000000000000000000000005fbdb2315678afecb367f032d93f642f64180aa3, \
          0x000000000000000000000000000000000000000000000000000000000000009600000000000000000000000000000000000000000000000000000000000000fa",
         "Repay(this, 150, 250) must encode amount=0x96 (150) and \
          post-op borrows balance = 400 - 150 = 250 = 0xfa"
@@ -6382,9 +6405,176 @@ fn test_lending_pattern_via_ct_print_full() {
     assert_eq!(
         ios[3].1,
         "0xf279e6a1f5e320cca91135676d9cb6e44ca8a08c0b88342bcdb1144f6511b568, \
-         0x5fbdb2315678afecb367f032d93f642f64180aa3, \
+         0x0000000000000000000000005fbdb2315678afecb367f032d93f642f64180aa3, \
          0x000000000000000000000000000000000000000000000000000000000000012c00000000000000000000000000000000000000000000000000000000000002bc",
         "Withdraw(this, 300, 700) must encode amount=0x12c (300) and \
          post-op deposits balance = 1000 - 300 = 700 = 0x2bc"
     );
+}
+
+// ===========================================================================
+// import_subfolder/Main.sol  — two-file compilation, import from a subfolder
+// ===========================================================================
+
+/// Records `Main.sol::run()`, which imports `./lib/Lib.sol` and returns
+/// `add1(41)`.  solc numbers every source of the compilation; the
+/// recorder must keep that numbering, so `run` lands in `Main.sol` and
+/// `add1` lands in `lib/Lib.sol`, with the call of `run` and the
+/// parameter `x` present.
+#[test]
+fn test_import_subfolder_via_ct_print_full() {
+    let Some(doc) = record_and_dump_full(
+        "test_import_subfolder_via_ct_print_full",
+        "import_subfolder",
+        "Main.sol",
+        "run",
+    ) else {
+        return;
+    };
+    assert_metadata_program_is_source_path(&doc, "import_subfolder", "Main.sol");
+
+    let paths: Vec<&str> = doc["paths"]
+        .as_array()
+        .expect("paths array")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        paths.iter().any(|p| p.ends_with("Main.sol")),
+        "paths must include Main.sol; got {paths:?}"
+    );
+    assert!(
+        paths.iter().any(|p| p.ends_with("Lib.sol")),
+        "paths must include lib/Lib.sol; got {paths:?}"
+    );
+
+    let functions: Vec<&str> = doc["functions"]
+        .as_array()
+        .expect("functions array")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        functions.contains(&"run"),
+        "function table must contain `run`; got {functions:?}"
+    );
+    assert!(
+        functions.contains(&"add1"),
+        "function table must contain `add1`; got {functions:?}"
+    );
+
+    let entries = observed_call_entry_funcs(&doc);
+    assert!(
+        entries.iter().any(|n| n == "run"),
+        "the call of `run` must appear; got {entries:?}"
+    );
+    assert!(
+        entries.iter().any(|n| n == "add1"),
+        "the call of `add1` must appear; got {entries:?}"
+    );
+
+    let steps = observed_step_path_lines(&doc);
+    assert!(
+        steps
+            .iter()
+            .any(|(p, line)| p.ends_with("Main.sol") && (*line == 7 || *line == 8)),
+        "steps of `run` must land in Main.sol; got {steps:?}"
+    );
+    assert!(
+        steps
+            .iter()
+            .any(|(p, line)| p.ends_with("Lib.sol") && (*line == 4 || *line == 5)),
+        "steps of `add1` must land in lib/Lib.sol, not on Main.sol lines; got {steps:?}"
+    );
+    assert!(
+        !steps
+            .iter()
+            .any(|(p, line)| p.ends_with("Main.sol") && (*line == 4 || *line == 5)),
+        "Lib.sol lines must not be attributed to Main.sol; got {steps:?}"
+    );
+
+    let varnames: Vec<&str> = doc["varnames"]
+        .as_array()
+        .expect("varnames array")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        varnames.contains(&"x"),
+        "add1's parameter `x` must surface; got {varnames:?}"
+    );
+}
+
+/// The recording directory keeps a copy of every compilation source,
+/// including an import that lives in a subfolder.
+#[test]
+fn test_import_subfolder_copies_every_source() {
+    if ct_print_required("test_import_subfolder_copies_every_source").is_none() {
+        return;
+    }
+    let tmp_dir = tempfile::tempdir().expect("tempdir");
+    let out_dir = tmp_dir.path().join("traces");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    run_recorder_cli_with_from_and_value(
+        &test_program("import_subfolder", "Main.sol"),
+        &out_dir,
+        "run",
+        None,
+        None,
+    );
+    let lib = out_dir.join("lib").join("Lib.sol");
+    assert!(
+        lib.is_file(),
+        "recording must copy the imported source to {}",
+        lib.display()
+    );
+    assert!(out_dir.join("Main.sol").is_file());
+    let copied = std::fs::read_to_string(&lib).expect("read copied Lib.sol");
+    assert!(
+        copied.contains("function add1"),
+        "copied Lib.sol must be the imported source, got {copied}"
+    );
+}
+
+/// Inner frames of `Interface.sol` must resolve with Token's source map:
+/// the constructor, `transfer`, and `balanceOf` lines of `Token`.
+#[test]
+fn test_interface_inner_contract_lines() {
+    let Some(doc) = record_and_dump_full(
+        "test_interface_inner_contract_lines",
+        "interface",
+        "Interface.sol",
+        "run",
+    ) else {
+        return;
+    };
+    let lines = observed_step_lines(&doc);
+    for want in [64, 65, 70, 74, 76] {
+        assert!(
+            lines.contains(&want),
+            "Interface.sol inner Token lines must appear (wanted line {want}); got {lines:?}"
+        );
+    }
+}
+
+/// Inner frames of `DelegateCall.sol` must resolve with Impl's source map:
+/// CREATE runs Impl's constructor/runtime setup and DELEGATECALL runs
+/// `Impl.setStored`.
+#[test]
+fn test_delegate_call_inner_contract_lines() {
+    let Some(doc) = record_and_dump_full(
+        "test_delegate_call_inner_contract_lines",
+        "delegate_call",
+        "DelegateCall.sol",
+        "run",
+    ) else {
+        return;
+    };
+    let lines = observed_step_lines(&doc);
+    for want in [30, 31] {
+        assert!(
+            lines.contains(&want),
+            "DelegateCall.sol inner Impl.setStored lines must appear (wanted line {want}); got {lines:?}"
+        );
+    }
 }

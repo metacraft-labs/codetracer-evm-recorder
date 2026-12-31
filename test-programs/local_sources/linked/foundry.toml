@@ -1,0 +1,6 @@
+[profile.default]
+src = "src"
+out = "build"
+libs = []
+optimizer = true
+optimizer_runs = 1000

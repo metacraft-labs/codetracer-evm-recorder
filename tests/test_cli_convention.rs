@@ -705,3 +705,594 @@ fn test_recorded_trace_via_ct_print_json() {
         "internal call args for `add` must decode as decimal Int"
     );
 }
+
+// ---------------------------------------------------------------------------
+// `record` entry-point selection — function, overload, arrays, contract
+// ---------------------------------------------------------------------------
+
+fn recorder_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_codetracer-evm-recorder")
+}
+
+fn write_temp_sol(dir: &Path, name: &str, source: &str) -> PathBuf {
+    let path = dir.join(name);
+    std::fs::write(&path, source).expect("write temp solidity fixture");
+    path
+}
+
+fn run_record(source: &Path, out_dir: &Path, extra: &[&str]) -> std::process::Output {
+    let mut cmd = Command::new(recorder_bin());
+    cmd.args(["record"])
+        .arg(source)
+        .args(["--out-dir"])
+        .arg(out_dir)
+        .env_remove("CODETRACER_EVM_RECORDER_DISABLED")
+        .env_remove("CODETRACER_EVM_RECORDER_OUT_DIR");
+    cmd.args(extra);
+    cmd.output().expect("failed to run recorder")
+}
+
+fn combined_output(output: &std::process::Output) -> String {
+    format!(
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+/// An unknown `--function` must fail and name the functions that exist.
+/// Falling back to the first ABI function records the wrong entry point.
+#[test]
+fn test_unknown_function_errors_with_available_functions() {
+    assert!(has_solc(), "solc required on PATH");
+    assert!(has_anvil(), "anvil required on PATH");
+
+    let tmp_dir = tempfile::tempdir().expect("tempdir");
+    let out_dir = tmp_dir.path().join("unknown-fn");
+    let output = run_record(
+        &flow_test_source(),
+        &out_dir,
+        &["--function", "doesNotExist"],
+    );
+
+    assert!(
+        !output.status.success(),
+        "unknown --function must fail; {}",
+        combined_output(&output)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("doesNotExist"),
+        "error must name the unknown function; got:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("compute"),
+        "error must list available functions such as `compute`; got:\n{stderr}"
+    );
+    assert!(
+        ct_files_in(&out_dir).is_empty(),
+        "unknown --function must not write a recording"
+    );
+}
+
+/// Omitting `--function` keeps the documented default: `run`, or the first
+/// function when the contract has no `run`.
+/// Guards existing behaviour, and proves no repair.
+#[test]
+fn test_default_function_falls_back_when_run_is_absent() {
+    assert!(has_solc(), "solc required on PATH");
+    assert!(has_anvil(), "anvil required on PATH");
+
+    let tmp_dir = tempfile::tempdir().expect("tempdir");
+    let out_dir = tmp_dir.path().join("default-fn");
+    let output = run_record(&flow_test_source(), &out_dir, &[]);
+
+    assert!(
+        output.status.success(),
+        "default --function fallback should record FlowTest.compute; {}",
+        combined_output(&output)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("compute"),
+        "default fallback should call compute when run is absent; got:\n{stderr}"
+    );
+    assert!(
+        !ct_files_in(&out_dir).is_empty(),
+        "default fallback should write a .ct container"
+    );
+}
+
+/// An overloaded name without a signature is ambiguous and must list the
+/// matching signatures. A full signature selects one overload.
+#[test]
+fn test_overloaded_function_requires_signature() {
+    assert!(has_solc(), "solc required on PATH");
+    assert!(has_anvil(), "anvil required on PATH");
+
+    let tmp_dir = tempfile::tempdir().expect("tempdir");
+    let source = write_temp_sol(
+        tmp_dir.path(),
+        "Overload.sol",
+        r#"
+pragma solidity ^0.8.0;
+contract Overload {
+    function pick(uint256 x) public pure returns (uint256) { return x; }
+    function pick(address a) public pure returns (address) { return a; }
+    function run() public pure returns (uint256) { return 1; }
+}
+"#,
+    );
+
+    let ambiguous_dir = tmp_dir.path().join("overload-ambiguous");
+    let ambiguous = run_record(&source, &ambiguous_dir, &["--function", "pick"]);
+    assert!(
+        !ambiguous.status.success(),
+        "overloaded --function pick must fail; {}",
+        combined_output(&ambiguous)
+    );
+    let stderr = String::from_utf8_lossy(&ambiguous.stderr);
+    assert!(
+        stderr.contains("pick(uint256)") && stderr.contains("pick(address)"),
+        "error must list matching overload signatures; got:\n{stderr}"
+    );
+    assert!(
+        ct_files_in(&ambiguous_dir).is_empty(),
+        "ambiguous overload must not write a recording"
+    );
+
+    let chosen_dir = tmp_dir.path().join("overload-chosen");
+    let chosen = run_record(&source, &chosen_dir, &["--function", "pick(uint256)"]);
+    assert!(
+        chosen.status.success(),
+        "--function 'pick(uint256)' should select that overload; {}",
+        combined_output(&chosen)
+    );
+    let chosen_err = String::from_utf8_lossy(&chosen.stderr);
+    assert!(
+        chosen_err.contains("pick(uint256)"),
+        "selected overload should be the recorded entry point; got:\n{chosen_err}"
+    );
+    assert!(
+        chosen_err.contains("status=ok"),
+        "pick(uint256) with the default argument must succeed; got:\n{chosen_err}"
+    );
+}
+
+/// Array parameters must be encoded as arrays, or refused with the existing
+/// unsupported-type diagnostic. Prefix matching `uint*` currently treats
+/// `uint256[]` as a scalar, sends the wrong calldata, records the revert,
+/// and still exits 0.
+#[test]
+fn test_array_parameters_are_not_encoded_as_scalars() {
+    assert!(has_solc(), "solc required on PATH");
+    assert!(has_anvil(), "anvil required on PATH");
+
+    let tmp_dir = tempfile::tempdir().expect("tempdir");
+    let source = write_temp_sol(
+        tmp_dir.path(),
+        "Arrays.sol",
+        r#"
+pragma solidity ^0.8.0;
+contract Arrays {
+    function takeUintArr(uint256[] calldata xs) public pure returns (uint256) {
+        return xs.length;
+    }
+    function takeIntArr(int256[] calldata xs) public pure returns (uint256) {
+        return xs.length;
+    }
+    function takeUintFixed(uint256[2] calldata xs) public pure returns (uint256) {
+        return xs[0] + xs[1];
+    }
+    function takeBytes32Arr(bytes32[] calldata xs) public pure returns (uint256) {
+        return xs.length;
+    }
+    function takeAddrArr(address[] calldata xs) public pure returns (uint256) {
+        return xs.length;
+    }
+    function takeBoolFixed(bool[2] calldata xs) public pure returns (bool) {
+        return xs[0] || xs[1];
+    }
+}
+"#,
+    );
+
+    for function in [
+        "takeUintArr",
+        "takeIntArr",
+        "takeUintFixed",
+        "takeBytes32Arr",
+        "takeAddrArr",
+        "takeBoolFixed",
+    ] {
+        let out_dir = tmp_dir.path().join(function);
+        let output = run_record(&source, &out_dir, &["--function", function]);
+        let text = combined_output(&output);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        if output.status.success() {
+            assert!(
+                stderr.contains("status=ok"),
+                "{function}: encoded default must produce a successful call, not a recorded revert; {text}"
+            );
+            assert!(
+                !stderr.contains("Transaction reverted"),
+                "{function}: wrong calldata must not be sent; {text}"
+            );
+        } else {
+            assert!(
+                stderr.contains("cannot synthesise a default value")
+                    || stderr.contains("cannot synthesize a default value"),
+                "{function}: unsupported array types must use the existing diagnostic; {text}"
+            );
+            assert!(
+                ct_files_in(&out_dir).is_empty(),
+                "{function}: a refused type must not write a recording"
+            );
+        }
+    }
+}
+
+/// When several deployable contracts exist and none is named like the file,
+/// `record` must fail and list the candidates instead of deploying the
+/// alphabetically first one.
+#[test]
+fn test_ambiguous_contract_errors_with_candidates() {
+    assert!(has_solc(), "solc required on PATH");
+    assert!(has_anvil(), "anvil required on PATH");
+
+    let tmp_dir = tempfile::tempdir().expect("tempdir");
+    let source = write_temp_sol(
+        tmp_dir.path(),
+        "Multi.sol",
+        r#"
+pragma solidity ^0.8.0;
+contract Alpha {
+    function run() public pure returns (uint256) { return 1; }
+}
+contract Beta {
+    function run() public pure returns (uint256) { return 2; }
+}
+"#,
+    );
+    let out_dir = tmp_dir.path().join("ambiguous-contract");
+    let output = run_record(&source, &out_dir, &[]);
+
+    assert!(
+        !output.status.success(),
+        "several deployable contracts and no file-stem match must fail; {}",
+        combined_output(&output)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Alpha") && stderr.contains("Beta"),
+        "error must list deployable candidates; got:\n{stderr}"
+    );
+    assert!(
+        ct_files_in(&out_dir).is_empty(),
+        "ambiguous contract selection must not write a recording"
+    );
+}
+
+/// Exactly one deployable contract is taken even when its name differs from
+/// the file stem. Interfaces, libraries, and abstract contracts are ignored.
+#[test]
+fn test_single_deployable_contract_is_selected() {
+    assert!(has_solc(), "solc required on PATH");
+    assert!(has_anvil(), "anvil required on PATH");
+
+    let tmp_dir = tempfile::tempdir().expect("tempdir");
+    let source = write_temp_sol(
+        tmp_dir.path(),
+        "Wrapper.sol",
+        r#"
+pragma solidity ^0.8.0;
+interface IFace {
+    function run() external returns (uint256);
+}
+library Lib {
+    function id(uint256 x) internal pure returns (uint256) { return x; }
+}
+abstract contract Base {
+    function run() public virtual returns (uint256);
+}
+contract OnlyOne is Base {
+    function run() public pure override returns (uint256) { return 7; }
+}
+"#,
+    );
+    let out_dir = tmp_dir.path().join("single-deployable");
+    let output = run_record(&source, &out_dir, &[]);
+    assert!(
+        output.status.success(),
+        "the single deployable contract should be selected; {}",
+        combined_output(&output)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Deployed OnlyOne"),
+        "must deploy OnlyOne, not an interface, library, or abstract contract; got:\n{stderr}"
+    );
+}
+
+/// `--contract` names the deployable contract when the file holds several.
+#[test]
+fn test_contract_flag_selects_named_contract() {
+    assert!(has_solc(), "solc required on PATH");
+    assert!(has_anvil(), "anvil required on PATH");
+
+    let tmp_dir = tempfile::tempdir().expect("tempdir");
+    let source = write_temp_sol(
+        tmp_dir.path(),
+        "Multi.sol",
+        r#"
+pragma solidity ^0.8.0;
+contract Alpha {
+    function run() public pure returns (uint256) { return 1; }
+}
+contract Beta {
+    function run() public pure returns (uint256) { return 2; }
+}
+"#,
+    );
+    let out_dir = tmp_dir.path().join("named-contract");
+    let output = run_record(&source, &out_dir, &["--contract", "Beta"]);
+    assert!(
+        output.status.success(),
+        "--contract Beta should deploy Beta; {}",
+        combined_output(&output)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Deployed Beta"),
+        "--contract Beta must deploy Beta; got:\n{stderr}"
+    );
+}
+
+/// A contract and an imported interface can share a bare name. Kind lookup
+/// must use file and name together, or the later AST entry hides the
+/// deployable contract and `record` reports that there is nothing to deploy.
+/// Guards existing behaviour, and proves no repair.
+#[test]
+fn test_imported_interface_with_same_name_does_not_hide_contract() {
+    assert!(has_solc(), "solc required on PATH");
+    assert!(has_anvil(), "anvil required on PATH");
+
+    let tmp_dir = tempfile::tempdir().expect("tempdir");
+    write_temp_sol(
+        tmp_dir.path(),
+        "ZSame.sol",
+        r#"
+pragma solidity ^0.8.0;
+interface Same {
+    function run() external returns (uint256);
+}
+"#,
+    );
+    let source = write_temp_sol(
+        tmp_dir.path(),
+        "ASame.sol",
+        r#"
+pragma solidity ^0.8.0;
+import {Same as ISame} from "./ZSame.sol";
+contract Same {
+    function run() public pure returns (uint256) { return 1; }
+}
+"#,
+    );
+    let out_dir = tmp_dir.path().join("same-name-import");
+    let output = run_record(&source, &out_dir, &[]);
+    assert!(
+        output.status.success(),
+        "contract Same must stay deployable when an imported interface is also named Same; {}",
+        combined_output(&output)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Deployed Same"),
+        "must deploy the contract Same, not skip it as an interface; got:\n{stderr}"
+    );
+    assert!(
+        !ct_files_in(&out_dir).is_empty(),
+        "recording Same must write a .ct container"
+    );
+}
+
+/// Two files can declare the same contract name. `--contract Shared` is
+/// then ambiguous and must list `file:Name` candidates. A unique bare name
+/// still works, and `--contract file:Name` selects one of the duplicates.
+#[test]
+fn test_duplicate_contract_name_requires_file_qualified_selection() {
+    assert!(has_solc(), "solc required on PATH");
+    assert!(has_anvil(), "anvil required on PATH");
+
+    let tmp_dir = tempfile::tempdir().expect("tempdir");
+    write_temp_sol(
+        tmp_dir.path(),
+        "SharedA.sol",
+        r#"
+pragma solidity ^0.8.0;
+contract Shared {
+    function run() public pure returns (uint256) { return 1; }
+}
+"#,
+    );
+    write_temp_sol(
+        tmp_dir.path(),
+        "SharedB.sol",
+        r#"
+pragma solidity ^0.8.0;
+contract Shared {
+    function run() public pure returns (uint256) { return 2; }
+}
+"#,
+    );
+    let source = write_temp_sol(
+        tmp_dir.path(),
+        "UseShared.sol",
+        r#"
+pragma solidity ^0.8.0;
+import "./SharedA.sol";
+import {Shared as SharedFromB} from "./SharedB.sol";
+contract UseShared {
+    function run() public pure returns (uint256) { return 0; }
+}
+"#,
+    );
+
+    let ambiguous_dir = tmp_dir.path().join("shared-ambiguous");
+    let ambiguous = run_record(&source, &ambiguous_dir, &["--contract", "Shared"]);
+    assert!(
+        !ambiguous.status.success(),
+        "--contract Shared must fail when two files declare Shared; {}",
+        combined_output(&ambiguous)
+    );
+    let stderr = String::from_utf8_lossy(&ambiguous.stderr);
+    assert!(
+        stderr.contains("SharedA.sol:Shared") && stderr.contains("SharedB.sol:Shared"),
+        "error must list candidates as file:Name; got:\n{stderr}"
+    );
+    assert!(
+        ct_files_in(&ambiguous_dir).is_empty(),
+        "ambiguous --contract Shared must not write a recording"
+    );
+
+    let qualified_dir = tmp_dir.path().join("shared-qualified");
+    let qualified = run_record(
+        &source,
+        &qualified_dir,
+        &["--contract", "SharedB.sol:Shared"],
+    );
+    assert!(
+        qualified.status.success(),
+        "--contract SharedB.sol:Shared should deploy that contract; {}",
+        combined_output(&qualified)
+    );
+    let qualified_err = String::from_utf8_lossy(&qualified.stderr);
+    assert!(
+        qualified_err.contains("Deployed Shared"),
+        "--contract SharedB.sol:Shared must deploy Shared; got:\n{qualified_err}"
+    );
+
+    let unique_dir = tmp_dir.path().join("shared-unique");
+    let unique = run_record(&source, &unique_dir, &["--contract", "UseShared"]);
+    assert!(
+        unique.status.success(),
+        "a unique --contract name must keep working; {}",
+        combined_output(&unique)
+    );
+    let unique_err = String::from_utf8_lossy(&unique.stderr);
+    assert!(
+        unique_err.contains("Deployed UseShared"),
+        "unique --contract UseShared must deploy UseShared; got:\n{unique_err}"
+    );
+}
+
+/// The default for a dynamic array is empty, whatever its element type is. A
+/// fixed array longer than the limit for default values is refused with a
+/// message, and no recording is written.
+#[test]
+fn test_default_arguments_of_array_types_with_a_long_fixed_array() {
+    assert!(has_solc(), "solc required on PATH");
+    assert!(has_anvil(), "anvil required on PATH");
+
+    let tmp_dir = tempfile::tempdir().expect("tempdir");
+    let source = write_temp_sol(
+        tmp_dir.path(),
+        "LongArray.sol",
+        r#"
+pragma solidity ^0.8.0;
+contract LongArray {
+    function takeEmpty(uint256[100000000][] calldata xs) public pure returns (uint256) {
+        return xs.length;
+    }
+    function takeFixed(uint256[100000000] calldata xs) public pure returns (uint256) {
+        return xs[0];
+    }
+}
+"#,
+    );
+
+    let empty_dir = tmp_dir.path().join("empty");
+    let empty = run_record_with_timeout(
+        &source,
+        &empty_dir,
+        &["--function", "takeEmpty"],
+        std::time::Duration::from_secs(20),
+    );
+    assert!(
+        empty.status.success(),
+        "empty uint256[100000000][] must be called with an empty array; {}",
+        combined_output(&empty)
+    );
+    let empty_err = String::from_utf8_lossy(&empty.stderr);
+    assert!(
+        empty_err.contains("status=ok"),
+        "takeEmpty with the default empty array must succeed; got:\n{empty_err}"
+    );
+    assert!(
+        !ct_files_in(&empty_dir).is_empty(),
+        "takeEmpty must write a .ct container"
+    );
+
+    let fixed_dir = tmp_dir.path().join("fixed");
+    let fixed = run_record_with_timeout(
+        &source,
+        &fixed_dir,
+        &["--function", "takeFixed"],
+        std::time::Duration::from_secs(20),
+    );
+    assert!(
+        !fixed.status.success(),
+        "a needed uint256[100000000] default must be refused with a message; {}",
+        combined_output(&fixed)
+    );
+    let fixed_err = String::from_utf8_lossy(&fixed.stderr);
+    assert!(
+        fixed_err.contains("limit")
+            || fixed_err.contains("too large")
+            || fixed_err.contains("exceed"),
+        "error must say the fixed array exceeds the default-value limit; got:\n{fixed_err}"
+    );
+    assert!(
+        ct_files_in(&fixed_dir).is_empty(),
+        "a refused argument must not write a recording"
+    );
+}
+
+fn run_record_with_timeout(
+    source: &Path,
+    out_dir: &Path,
+    extra: &[&str],
+    timeout: std::time::Duration,
+) -> std::process::Output {
+    let mut cmd = Command::new(recorder_bin());
+    cmd.args(["record"])
+        .arg(source)
+        .args(["--out-dir"])
+        .arg(out_dir)
+        .env_remove("CODETRACER_EVM_RECORDER_DISABLED")
+        .env_remove("CODETRACER_EVM_RECORDER_OUT_DIR")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    cmd.args(extra);
+    let mut child = cmd.spawn().expect("failed to spawn recorder");
+    let start = std::time::Instant::now();
+    loop {
+        if child.try_wait().expect("wait recorder").is_some() {
+            return child.wait_with_output().expect("collect recorder output");
+        }
+        if start.elapsed() > timeout {
+            let _ = child.kill();
+            let output = child
+                .wait_with_output()
+                .expect("collect timed-out recorder output");
+            panic!(
+                "recorder exceeded {:?}; {}",
+                timeout,
+                combined_output(&output)
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}

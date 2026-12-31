@@ -8,15 +8,22 @@ use alloy::primitives::Address;
 
 use crate::call_tree::{CallTree, CallType};
 use crate::contract_registry::ContractRegistry;
-use crate::memory_tracker::MemoryTracker;
+use crate::locals::{self, LocalsModel, LocalsTracker, Range, Reading};
 use crate::revert_decode;
 use crate::solidity_ast::{FunctionDef, SolidityAst};
 use crate::source_map::{self, JumpType, SourceMap};
-use crate::stack_tracker::StackTracker;
 use crate::storage_layout::StorageLayout;
+use crate::storage_state::{OwnerId, StorageState};
 use crate::structlog::StructLog;
 
+/// The name of a call whose function is not certain.
+const UNKNOWN_FUNCTION: &str = "unknown_fn";
+
 const INTERNAL_CALL_LOOKAHEAD: usize = 5;
+
+/// Return data of an external call beyond this size is recorded as not
+/// available.
+const MAX_RETURNED_BYTES: usize = 128 * 1024;
 
 /// What an internal `[in]` jump opened, so that the matching `[out]` jump
 /// closes the same thing.
@@ -61,45 +68,128 @@ fn jump_lands_in_generated_code(
         .is_none()
 }
 
-/// Drop every label and size the symbolic stack to the concrete stack left
-/// by the JUMP whose pre-execution stack is `stack_before_jump` (the JUMP
-/// pops its destination). Slots are indexed from the stack bottom, so the
-/// depth must match the concrete stack for later labels to read the right
-/// values.
-fn resync_tracker_after_jump(
-    tracker: &mut StackTracker,
-    stack_before_jump: Option<&[alloy::primitives::U256]>,
-) {
-    match stack_before_jump {
-        Some(stack) => tracker.seed_top_labels(stack.len().saturating_sub(1), &[]),
-        None => tracker.reset(),
-    }
-}
-
-/// Close the frame an `[out]` jump returns from. A user call gets its
-/// return; generated code has none. An `[out]`
-/// with no open frame is recorded as a return, as before frames were tracked.
-///
-/// Returning from generated code leaves the tracker alone: it followed the
-/// helper's instructions, so the caller's labels are still in place.
+/// Close the frame an `[out]` jump returns from. A user call gets the value
+/// it returns; generated code has none. An `[out]` with no open frame is
+/// recorded as a return, as before frames were tracked.
 fn close_jump_frame(
     frames: &mut Vec<JumpFrame>,
     writer: &mut dyn TraceWriter,
-    tracker: &mut StackTracker,
-    stack_before_jump: Option<&[alloy::primitives::U256]>,
-    return_type_id: TypeId,
+    tracker: &mut LocalsTracker,
+    model: Option<&LocalsModel>,
+    log: &StructLog,
 ) {
     match frames.pop() {
-        Some(JumpFrame::Generated) => {}
+        Some(JumpFrame::Generated) => tracker.leave_helper(),
         Some(JumpFrame::User) | None => {
-            let ret_val = ValueRecord::Raw {
-                r: "0x".to_string(),
-                type_id: return_type_id,
-            };
-            TraceWriter::register_return(writer, ret_val);
-            resync_tracker_after_jump(tracker, stack_before_jump);
+            let value = tracker.leave(writer, model, log.stack.as_deref(), log.memory.as_deref());
+            TraceWriter::register_return(writer, value);
         }
     }
+}
+
+/// End the calls an exited contract left open, and then the external call
+/// itself. `resumed` is the index of the caller's next instruction, so the one
+/// before it ended the contract.
+fn close_external_call(
+    open: Vec<JumpFrame>,
+    writer: &mut dyn TraceWriter,
+    struct_logs: &[StructLog],
+    resumed: usize,
+) {
+    let depth = struct_logs[resumed].depth;
+    let last = resumed.checked_sub(1).map(|i| &struct_logs[i]);
+    let call = struct_logs[..resumed]
+        .iter()
+        .rev()
+        .find(|l| l.depth <= depth);
+    let creates_contract = call.is_some_and(|l| l.op.starts_with("CREATE"));
+    for frame in open {
+        if frame == JumpFrame::User {
+            // The contract ended inside this call: it never returned.
+            let value = locals::not_available(writer, "<return value>");
+            TraceWriter::register_return(writer, value);
+        }
+    }
+    let returned = match last.map(|l| l.op.as_ref()) {
+        Some("STOP" | "SELFDESTRUCT") => Some(Vec::new()),
+        // A constructor returns the new contract's code, not a value.
+        Some("RETURN") if !creates_contract => last.and_then(returned_bytes),
+        _ => None,
+    };
+    let value = match returned {
+        Some(bytes) => ValueRecord::Raw {
+            r: locals::hex_literal(&bytes),
+            type_id: writer.ensure_type_id(TypeKind::Seq, "bytes"),
+        },
+        None => locals::not_available(writer, "bytes"),
+    };
+    TraceWriter::register_return(writer, value);
+}
+
+/// End the calls that never returned, because the transaction reverted or
+/// halted inside them. Left open they would be recorded as returning nothing.
+fn close_unfinished_calls(open: &[Vec<JumpFrame>], writer: &mut dyn TraceWriter) {
+    for (depth, frames) in open.iter().enumerate().rev() {
+        let calls = frames.iter().filter(|f| **f == JumpFrame::User).count();
+        // Below the first depth the external call itself is open as well.
+        for _ in 0..calls + usize::from(depth > 0) {
+            let value = locals::not_available(writer, "<return value>");
+            TraceWriter::register_return(writer, value);
+        }
+    }
+}
+
+/// The bytes a `RETURN` hands to its caller. Memory it reads past what the
+/// trace shows was never written and is zero.
+fn returned_bytes(log: &StructLog) -> Option<Vec<u8>> {
+    let stack = log.stack.as_deref()?;
+    let offset = usize::try_from(*stack.last()?).ok()?;
+    let size = usize::try_from(*stack.get(stack.len().checked_sub(2)?)?).ok()?;
+    if size == 0 {
+        return Some(Vec::new());
+    }
+    if size > MAX_RETURNED_BYTES {
+        return None;
+    }
+    let mut memory = decode_struct_log_memory(Some(log.memory.as_ref()?));
+    let end = offset.checked_add(size)?;
+    if memory.len() < end {
+        memory.resize(end, 0);
+    }
+    Some(memory[offset..end].to_vec())
+}
+
+/// Record the locals in scope that the current step does not show yet, or
+/// shows with another value.
+fn record_locals(
+    writer: &mut dyn TraceWriter,
+    readings: Vec<Reading>,
+    shown: &mut std::collections::HashMap<String, ValueRecord>,
+) {
+    for Reading { name, value } in readings {
+        if shown.get(&name) != Some(&value) {
+            TraceWriter::register_variable_with_full_value(writer, &name, value.clone());
+            shown.insert(name, value);
+        }
+    }
+}
+
+/// Whether `opcode` can change memory.
+fn writes_memory(opcode: &str) -> bool {
+    matches!(
+        opcode,
+        "MSTORE"
+            | "MSTORE8"
+            | "MCOPY"
+            | "CALLDATACOPY"
+            | "CODECOPY"
+            | "EXTCODECOPY"
+            | "RETURNDATACOPY"
+            | "CALL"
+            | "CALLCODE"
+            | "DELEGATECALL"
+            | "STATICCALL"
+    )
 }
 
 /// Map a Solidity type name to the appropriate CodeTracer `TypeKind`.
@@ -203,7 +293,7 @@ fn build_compound_value(
 /// observe at least one `ValueRecord::Int` in the trace without
 /// silently downcasting larger storage slot keys (e.g.
 /// `keccak256` of a mapping key) into a lossy `i64`.
-fn value_record_for_local(
+pub(crate) fn value_record_for_local(
     value: alloy::primitives::U256,
     type_name: &str,
     type_id: TypeId,
@@ -300,7 +390,7 @@ fn keccak256_u256(input: &[u8]) -> alloy::primitives::U256 {
 ///   * Integer types (`uint*` / `int*`): canonical hex with a `0x`
 ///     prefix and no leading zeros, matching `format!("0x{:x}", ...)`.
 ///   * Everything else: full 32-byte hex blob (lossless fallback).
-fn format_mapping_key(key_type_label: &str, key_bytes: &[u8; 32]) -> String {
+pub(crate) fn format_mapping_key(key_type_label: &str, key_bytes: &[u8; 32]) -> String {
     if matches!(key_type_label, "address" | "address payable") {
         let mut s = String::with_capacity(2 + 40);
         s.push_str("0x");
@@ -327,44 +417,35 @@ fn format_mapping_key(key_type_label: &str, key_bytes: &[u8; 32]) -> String {
     s
 }
 
+/// Stage the arguments of the internal call that `log`, an `[in]` jump, makes.
+/// Returns them, because the writer also shows them on the callee's first step.
 fn stage_internal_call_args(
     writer: &mut dyn TraceWriter,
-    tracker: &mut StackTracker,
+    tracker: &LocalsTracker,
+    model: Option<&LocalsModel>,
     target_fn: Option<&FunctionDef>,
-    concrete_stack: Option<&[alloy::primitives::U256]>,
-    stack_items_above_params: usize,
-) {
-    let Some(target_fn) = target_fn else {
-        tracker.reset();
-        return;
-    };
-
-    let param_names: Vec<String> = target_fn
-        .parameters
-        .iter()
-        .map(|param| param.name.clone())
-        .collect();
-    let Some(stack) = concrete_stack else {
-        tracker.reset();
-        return;
-    };
-    let callee_stack_depth = stack.len().saturating_sub(stack_items_above_params);
-    let occupied_slots = param_names.len() + stack_items_above_params;
-    if param_names.is_empty() || occupied_slots > stack.len() {
-        tracker.seed_top_labels(callee_stack_depth, &param_names);
-        return;
-    }
-
-    let first_param_slot = stack.len() - occupied_slots;
-    for (idx, param) in target_fn.parameters.iter().enumerate() {
-        let value = stack[first_param_slot + idx];
-        let type_kind = type_kind_for_solidity_type(&param.type_name);
-        let type_id = TraceWriter::ensure_type_id(writer, type_kind, &param.type_name);
-        let val_record = value_record_for_local(value, &param.type_name, type_id);
-        writer.arg(&param.name, val_record);
-    }
-
-    tracker.seed_top_labels(callee_stack_depth, &param_names);
+    log: &StructLog,
+) -> std::collections::HashMap<String, ValueRecord> {
+    let stack = log.stack.as_deref().unwrap_or(&[]);
+    let arguments = tracker
+        .arguments(writer, model, stack, log.memory.as_deref())
+        .unwrap_or_else(|| {
+            let parameters = target_fn.map_or(&[][..], |f| f.parameters.as_slice());
+            parameters
+                .iter()
+                .map(|p| Reading {
+                    name: p.name.clone(),
+                    value: locals::not_available(writer, &p.type_name),
+                })
+                .collect()
+        });
+    arguments
+        .into_iter()
+        .map(|Reading { name, value }| {
+            writer.arg(&name, value.clone());
+            (name, value)
+        })
+        .collect()
 }
 
 /// Main EVM trace recorder. Processes EVM execution traces (structLog or
@@ -373,12 +454,18 @@ pub struct EvmRecorder {
     writer: Box<dyn TraceWriter + Send>,
     type_names: Vec<String>,
     output_dir: PathBuf,
+    /// Program label passed to the writer: the recorded source path for
+    /// `record`, or the transaction identity for the on-chain route.
+    program: String,
     /// Paths already registered with their per-line byte-length tables
     /// via `register_path_with_line_lengths`.  Tracked so we only emit
     /// the Layout A `paths.dat` record once per source file (the first
     /// registration wins per the Nim writer's semantics — see
     /// `codetracer_trace_writer_nim::NimTraceWriter::register_path_with_line_lengths`).
     paths_with_line_lengths: HashSet<PathBuf>,
+    /// See [`Self::set_initial_storage`].
+    initial_storage:
+        std::collections::HashMap<(Address, alloy::primitives::U256), alloy::primitives::U256>,
     /// Executed steps whose frame had no artifacts at all: no source map and no
     /// disassembly listing, so the step could only be dropped. Zero in a correct
     /// recording, whether or not verified source was found, because every executed
@@ -395,6 +482,10 @@ pub struct EvmRecorder {
     /// share of the execution that has backing source.
     steps_on_source: u64,
     steps_on_listing: u64,
+    /// See [`Self::set_opening_source`].
+    opening_source: Option<usize>,
+    /// See [`Self::set_source_notes`].
+    source_notes: Vec<(&'static str, String)>,
 }
 
 /// Compute the per-line UTF-8 byte-length table required by the
@@ -469,11 +560,15 @@ impl EvmRecorder {
             writer,
             type_names: Vec::new(),
             output_dir: output_dir.to_path_buf(),
+            program: program.to_string(),
             paths_with_line_lengths: HashSet::new(),
+            initial_storage: std::collections::HashMap::new(),
             steps_without_artifacts: 0,
             steps_off_code: 0,
             steps_on_source: 0,
             steps_on_listing: 0,
+            opening_source: None,
+            source_notes: Vec::new(),
         })
     }
 
@@ -591,6 +686,10 @@ impl EvmRecorder {
     /// * `solidity_ast` - Optional Solidity AST for local variable reconstruction
     ///   (only effective for unoptimized Solidity code).
     #[allow(clippy::too_many_arguments)]
+    ///
+    /// All of `struct_logs` must be steps of this one code. A call into another
+    /// contract would be read through its source map too, so a recording uses
+    /// [`Self::record_from_structlog_multi_contract`].
     pub fn record_from_structlog(
         &mut self,
         struct_logs: &[StructLog],
@@ -630,10 +729,6 @@ impl EvmRecorder {
         }
         TraceWriter::start(&mut *self.writer, main_path, Line(1));
 
-        // The uint256 type id (first registered type) for storage values
-        let uint256_type_id =
-            TypeId(TraceWriter::ensure_type_id(&mut *self.writer, TypeKind::Int, "uint256").0);
-
         let mut prev_line: Option<(i32, u32, u32)> = None; // (file_index, line, column)
         let mut prev_depth: u64 = 1;
 
@@ -648,14 +743,15 @@ impl EvmRecorder {
         let mut jump_frames: Vec<Vec<JumpFrame>> = Vec::new();
 
         // --- Local variable tracking (M5) ---
-        // One StackTracker per call-stack depth.  We keep a small Vec indexed
-        // by depth (depth 1 = index 0).  Resetting on depth changes keeps the
-        // symbolic stack consistent with the real EVM stack.
-        let mut stack_trackers: Vec<StackTracker> = Vec::new();
-        // Parallel memory trackers for memory-escalated locals (struct,
-        // dynamic array, string, bytes, ...).  Indexed by depth identical
-        // to `stack_trackers`.
-        let mut memory_trackers: Vec<MemoryTracker> = Vec::new();
+        // One tracker per EVM call depth (depth 1 = index 0), kept while an
+        // inner call runs: the caller's locals are still there afterwards.
+        let mut trackers: Vec<LocalsTracker> = Vec::new();
+        // The locals the current step already shows, and the arguments the
+        // writer will show on the callee's first step.
+        let mut shown = std::collections::HashMap::new();
+        let mut arguments = std::collections::HashMap::new();
+        let model = solidity_ast.map(|ast| &*ast.locals);
+        let merged = model.map_or_else(Default::default, |m| m.merged_functions(source_map));
 
         // --- Storage variable carry-forward ---
         // SSTORE opcodes only fire once per slot write.  To make storage
@@ -682,6 +778,7 @@ impl EvmRecorder {
         let mut mapping_slot_names: std::collections::HashMap<alloy::primitives::U256, String> =
             std::collections::HashMap::new();
 
+        let undone = undone_events(struct_logs);
         for (i, log) in struct_logs.iter().enumerate() {
             let pc = log.pc as usize;
 
@@ -701,13 +798,6 @@ impl EvmRecorder {
                     call_line,
                 );
                 TraceWriter::register_call(&mut *self.writer, fn_id, vec![]);
-                // Push a fresh tracker for the new call depth.
-                while stack_trackers.len() < log.depth as usize {
-                    stack_trackers.push(StackTracker::new());
-                }
-                while memory_trackers.len() < log.depth as usize {
-                    memory_trackers.push(MemoryTracker::new());
-                }
             } else if log.depth < prev_depth {
                 // Returning from an external call.
                 //
@@ -745,50 +835,32 @@ impl EvmRecorder {
 
                 let depth_diff = prev_depth - log.depth;
                 for _ in 0..depth_diff {
-                    // User calls the exited contract left open end with it,
-                    // innermost first, before the external call itself.
-                    for frame in jump_frames.pop().unwrap_or_default().into_iter().rev() {
-                        if frame == JumpFrame::User {
-                            let ret_val = ValueRecord::Raw {
-                                r: "0x".to_string(),
-                                type_id: uint256_type_id,
-                            };
-                            TraceWriter::register_return(&mut *self.writer, ret_val);
-                        }
-                    }
-                    let ret_val = ValueRecord::Raw {
-                        r: "0x".to_string(),
-                        type_id: uint256_type_id,
-                    };
-                    TraceWriter::register_return(&mut *self.writer, ret_val);
+                    let open = jump_frames.pop().unwrap_or_default();
+                    close_external_call(open, &mut *self.writer, struct_logs, i);
                     // Pop the tracker for the exited depth.
-                    stack_trackers.pop();
-                    memory_trackers.pop();
+                    trackers.pop();
                 }
             }
 
             // Ensure we always have a tracker for the current depth.
-            while stack_trackers.len() < log.depth as usize {
-                stack_trackers.push(StackTracker::new());
-            }
-            while memory_trackers.len() < log.depth as usize {
-                memory_trackers.push(MemoryTracker::new());
+            while trackers.len() < log.depth as usize {
+                trackers.push(LocalsTracker::new());
             }
             while jump_frames.len() < log.depth as usize {
                 jump_frames.push(Vec::new());
             }
             let tracker_idx = (log.depth as usize).saturating_sub(1);
-            let tracker = &mut stack_trackers[tracker_idx];
+            let tracker = &mut trackers[tracker_idx];
             let jump_frames = &mut jump_frames[tracker_idx];
 
             // Decode the opcode byte (first byte of log.op hex, or look up by name).
             let opcode: Option<u8> = opcode_from_name(log.op.as_ref());
 
-            // Resolve the source map entry for this PC to get the byte offset.
-            let source_offset: Option<i32> = source_map
+            let stack = log.stack.as_deref().unwrap_or(&[]);
+            let at = source_map
                 .get_entry_for_pc(pc, &pc_to_idx)
-                .filter(|e| e.file_index >= 0)
-                .map(|e| e.offset);
+                .and_then(Range::of_entry);
+            tracker.before(model, at, stack);
 
             // --- Resolve PC to source location ---
             if let Some(location) = source_map.resolve_pc(pc, &pc_to_idx, source_contents) {
@@ -803,7 +875,8 @@ impl EvmRecorder {
                 let current = (file_idx, line, column);
 
                 // Emit a step if the source location changed
-                if prev_line != Some(current) {
+                let new_step = prev_line != Some(current);
+                if new_step {
                     let step_path = source_paths
                         .get(file_idx as usize)
                         .copied()
@@ -834,6 +907,9 @@ impl EvmRecorder {
                     // re-emission — the variable state has not changed.
                     if line_changed {
                         for (svar_name, svar_val) in &storage_state {
+                            if tracker.hides(model, at, svar_name) {
+                                continue;
+                            }
                             TraceWriter::register_variable_with_full_value(
                                 &mut *self.writer,
                                 svar_name,
@@ -843,75 +919,34 @@ impl EvmRecorder {
                     }
                 }
 
-                // --- Local variable emission (M5) ---
-                // After each step we check the in-scope variables and emit
-                // current values from the concrete stack.
-                //
-                // Important: structLog's `stack` is the state BEFORE the
-                // opcode executes.  The symbolic tracker models the state
-                // AFTER the opcode.  To reconcile, we look up concrete
-                // values from the NEXT step's stack (which reflects the
-                // post-execution state of the current opcode).
-                if let Some(op) = opcode {
-                    if let (Some(ast), Some(src_off)) = (solidity_ast, source_offset) {
-                        if let Some(func) = ast.function_at(src_off, file_idx) {
-                            let in_scope = func.vars_in_scope_at(src_off);
-                            // Update the symbolic tracker with in-scope variable info.
-                            let _ = tracker.process_step(op, pc, Some(src_off), &in_scope);
-
-                            // Drive the parallel memory tracker for memory-
-                            // escalated locals (struct, dynamic arrays, ...).
-                            // Only the MSTORE / MLOAD opcodes affect it; we
-                            // pay the structLog memory-decode cost only then.
-                            let mtracker = &mut memory_trackers[tracker_idx];
-                            if matches!(op, 0x51..=0x53) {
-                                let pre_stack = log.stack.as_deref().unwrap_or(&[]);
-                                let pre_memory = decode_struct_log_memory(log.memory.as_ref());
-                                let _ = mtracker.process_step(
-                                    op,
-                                    pc as u64,
-                                    Some(src_off),
-                                    &in_scope,
-                                    pre_stack,
-                                    &pre_memory,
-                                );
-                            }
-
-                            // Use the next step's stack for value lookup (post-execution).
-                            let post_stack =
-                                struct_logs.get(i + 1).and_then(|next| next.stack.as_ref());
-
-                            if let Some(concrete_stack) = post_stack {
-                                for var in &in_scope {
-                                    if let Some(val) =
-                                        tracker.get_variable_value(&var.name, concrete_stack)
-                                    {
-                                        let type_kind = type_kind_for_solidity_type(&var.type_name);
-                                        let type_id = TraceWriter::ensure_type_id(
-                                            &mut *self.writer,
-                                            type_kind,
-                                            &var.type_name,
-                                        );
-                                        let val_record =
-                                            value_record_for_local(val, &var.type_name, type_id);
-                                        TraceWriter::register_variable_with_full_value(
-                                            &mut *self.writer,
-                                            &var.name,
-                                            val_record,
-                                        );
-                                    }
-                                }
-                            }
-                        } else {
-                            // AST present but this PC is outside any known function
-                            // (e.g., contract preamble / dispatcher). Still advance
-                            // the tracker so the symbolic stack stays in sync.
-                            let _ = tracker.process_step(op, pc, Some(src_off), &[]);
-                        }
-                    } else {
-                        // No AST, or no source offset — still advance the tracker.
-                        let _ = tracker.process_step(op, pc, source_offset, &[]);
-                    }
+                // --- Local variables ---
+                // A step shows every local in scope with its value when the
+                // step begins, and again each value an instruction of the
+                // step changes. A log's stack and memory are the state before
+                // its instruction, the next log's the state after it.
+                if new_step {
+                    shown = std::mem::take(&mut arguments);
+                    let memory = log.memory.as_deref();
+                    let mut readings =
+                        tracker.readings(&mut *self.writer, model, at, stack, memory);
+                    // The step that enters a function has its arguments
+                    // from the call, also where slots cannot be followed.
+                    readings.retain(|r| {
+                        !matches!(r.value, ValueRecord::Error { .. })
+                            || !shown.contains_key(&r.name)
+                    });
+                    record_locals(&mut *self.writer, readings, &mut shown);
+                }
+                let next = struct_logs.get(i + 1).filter(|n| n.depth == log.depth);
+                let next_stack = next.and_then(|n| n.stack.as_deref());
+                let written = tracker.after(model, at, opcode, stack, next_stack);
+                if (written || (writes_memory(&log.op) && tracker.memory_in_scope(model, at)))
+                    && let (Some(next), Some(next_stack)) = (next, next_stack)
+                {
+                    let memory = next.memory.as_deref();
+                    let readings =
+                        tracker.readings(&mut *self.writer, model, at, next_stack, memory);
+                    record_locals(&mut *self.writer, readings, &mut shown);
                 }
 
                 // --- Jump type: internal calls / returns ---
@@ -927,8 +962,16 @@ impl EvmRecorder {
                                 solidity_ast,
                             ) {
                                 jump_frames.push(JumpFrame::Generated);
+                                tracker.enter_helper();
                             } else {
                                 jump_frames.push(JumpFrame::User);
+                                let target = next
+                                    .and_then(|n| {
+                                        source_map.get_entry_for_pc(n.pc as usize, &pc_to_idx)
+                                    })
+                                    .and_then(Range::of_entry);
+                                let target = target.filter(|t| !merged.contains(t));
+                                tracker.enter_function(model, target, log.stack.as_deref());
 
                                 // Internal function call.
                                 //
@@ -973,8 +1016,16 @@ impl EvmRecorder {
                                         solidity_ast,
                                     );
                                 }
+                                let is_named = target_fn.is_some();
+                                let is_merged = target_fn
+                                    .is_some_and(|f| merged.contains(&Range::of_source(&f.src)));
+                                if is_merged {
+                                    target_fn = None;
+                                }
                                 let fn_name = {
-                                    if let Some(target_fn) = target_fn {
+                                    if is_merged {
+                                        UNKNOWN_FUNCTION.to_string()
+                                    } else if let Some(target_fn) = target_fn {
                                         solidity_ast
                                             .map(|ast| ast.qualified_function_name(target_fn))
                                             .unwrap_or_else(|| target_fn.name.clone())
@@ -993,7 +1044,7 @@ impl EvmRecorder {
                                             format!("fn_at_pc_{}", next_log.pc)
                                         }
                                     } else {
-                                        "unknown_fn".to_string()
+                                        UNKNOWN_FUNCTION.to_string()
                                     }
                                 };
 
@@ -1007,12 +1058,12 @@ impl EvmRecorder {
                                     fn_path,
                                     Line(line as i64),
                                 );
-                                stage_internal_call_args(
+                                arguments = stage_internal_call_args(
                                     &mut *self.writer,
                                     tracker,
+                                    model,
                                     target_fn,
-                                    log.stack.as_deref(),
-                                    1,
+                                    log,
                                 );
                                 TraceWriter::register_call(&mut *self.writer, fn_id, vec![]);
                                 // The first genuine dispatcher-to-user transition
@@ -1020,7 +1071,7 @@ impl EvmRecorder {
                                 // never make a later nested call masquerade as entry.
                                 if !dispatcher_entry_seen {
                                     dispatcher_entry_seen = true;
-                                    if target_fn.is_some() {
+                                    if is_named {
                                         TraceWriter::mark_current_call_as_entry(&mut *self.writer)
                                             .map_err(|error| eyre::eyre!("{error}"))?;
                                     }
@@ -1030,35 +1081,27 @@ impl EvmRecorder {
                         JumpType::OutOf => {
                             // Close the genuine user entry or internal frame;
                             // finalization separately closes <toplevel>.
-                            close_jump_frame(
-                                jump_frames,
-                                &mut *self.writer,
-                                tracker,
-                                log.stack.as_deref(),
-                                uint256_type_id,
-                            );
+                            close_jump_frame(jump_frames, &mut *self.writer, tracker, model, log);
                         }
                         JumpType::Regular => {}
                     }
                 }
             } else {
-                // No source location — still advance the tracker.
-                if let Some(op) = opcode {
-                    let _ = tracker.process_step(op, pc, source_offset, &[]);
-                }
+                let next = struct_logs.get(i + 1).filter(|n| n.depth == log.depth);
+                let next_stack = next.and_then(|n| n.stack.as_deref());
+                tracker.after(model, at, opcode, stack, next_stack);
                 // Jumps inside code with no user source (solc's generated
                 // helpers) still open and close frames: the `[out]` of a
                 // helper entered from user code is here.
                 if let Some(entry) = source_map.get_entry_for_pc(pc, &pc_to_idx) {
                     match entry.jump_type {
-                        JumpType::Into => jump_frames.push(JumpFrame::Generated),
-                        JumpType::OutOf => close_jump_frame(
-                            jump_frames,
-                            &mut *self.writer,
-                            tracker,
-                            log.stack.as_deref(),
-                            uint256_type_id,
-                        ),
+                        JumpType::Into => {
+                            jump_frames.push(JumpFrame::Generated);
+                            tracker.enter_helper();
+                        }
+                        JumpType::OutOf => {
+                            close_jump_frame(jump_frames, &mut *self.writer, tracker, model, log)
+                        }
                         JumpType::Regular => {}
                     }
                 }
@@ -1195,7 +1238,13 @@ impl EvmRecorder {
                 let val = value_record_for_local(value, &type_name, type_id);
                 // Cache the storage variable for carry-forward to subsequent steps.
                 storage_state.insert(var_name.clone(), val.clone());
-                TraceWriter::register_variable_with_full_value(&mut *self.writer, &var_name, val);
+                if !tracker.hides(model, at, &var_name) {
+                    TraceWriter::register_variable_with_full_value(
+                        &mut *self.writer,
+                        &var_name,
+                        val,
+                    );
+                }
 
                 // --- Compound (Sequence / Struct) snapshot ---
                 // If the slot belongs to a fixed-size array or an
@@ -1221,11 +1270,13 @@ impl EvmRecorder {
                             &slot_values,
                         ) {
                             storage_state.insert(parent.label.clone(), compound.clone());
-                            TraceWriter::register_variable_with_full_value(
-                                &mut *self.writer,
-                                &parent.label,
-                                compound,
-                            );
+                            if !tracker.hides(model, at, &parent.label) {
+                                TraceWriter::register_variable_with_full_value(
+                                    &mut *self.writer,
+                                    &parent.label,
+                                    compound,
+                                );
+                            }
                         }
                     }
                 }
@@ -1246,10 +1297,8 @@ impl EvmRecorder {
             // EVM memory at the [offset, offset+size) range that
             // LOG{n} pops off the stack).  This is the M10 LOG{n}
             // ABI-decoding pin — see `IndexedEvents.sol`.
-            if let Some(content) =
-                build_log_event_content(log.op.as_ref(), log.stack.as_deref(), log.memory.as_ref())
-            {
-                let metadata = log.op.as_ref().to_string();
+            if let Some(content) = build_log_event_content(struct_logs, i) {
+                let metadata = event_label(log.op.as_ref(), undone.contains(&i));
                 TraceWriter::register_special_event(
                     &mut *self.writer,
                     EventLogKind::EvmEvent,
@@ -1272,7 +1321,7 @@ impl EvmRecorder {
                 TraceWriter::register_special_event(
                     &mut *self.writer,
                     EventLogKind::EvmEvent,
-                    "SELFDESTRUCT",
+                    &event_label("SELFDESTRUCT", undone.contains(&i)),
                     &content,
                 );
             }
@@ -1299,6 +1348,7 @@ impl EvmRecorder {
 
             prev_depth = log.depth;
         }
+        close_unfinished_calls(&jump_frames, &mut *self.writer);
 
         Ok(())
     }
@@ -1331,6 +1381,29 @@ impl EvmRecorder {
         (self.steps_on_source, self.steps_on_listing)
     }
 
+    /// Open the recording on this one of the entry contract's sources, by its
+    /// index. Without it the program label decides.
+    pub fn set_opening_source(&mut self, index: usize) {
+        self.opening_source = Some(index);
+    }
+
+    /// Begin the next multi-contract recording with these events, each a label
+    /// and a text that says what is not certain about a contract's source.
+    pub fn set_source_notes(&mut self, notes: Vec<(&'static str, String)>) {
+        self.source_notes = notes;
+    }
+
+    /// Give the next multi-contract recording the storage values from before
+    /// the transaction, for the slots [`crate::storage_state::slots_to_load`]
+    /// names. An array or struct shows a slot missing here as unknown until
+    /// the transaction reads or writes it.
+    pub fn set_initial_storage(
+        &mut self,
+        values: impl IntoIterator<Item = ((Address, alloy::primitives::U256), alloy::primitives::U256)>,
+    ) {
+        self.initial_storage = values.into_iter().collect();
+    }
+
     /// Process structLog entries with multi-contract support.
     ///
     /// Uses the [`ContractRegistry`] to switch source maps, storage layouts
@@ -1359,7 +1432,8 @@ impl EvmRecorder {
         }
 
         // ---------- initial artifacts for the entry-point contract ----------
-        let initial_artifacts = registry.get(&contract_address);
+        let entry_key = registry.code_key(0, contract_address);
+        let initial_artifacts = registry.get(&entry_key);
         // Only the entry contract's paths are read here: they name the container's main
         // source. Its source map is NOT a fallback for frames the registry does not know.
         let (init_source_paths, init_source_contents) = match initial_artifacts {
@@ -1367,27 +1441,65 @@ impl EvmRecorder {
             None => (&[][..], &[][..]),
         };
 
-        // Determine the main source path for TraceWriter::start.
-        let main_path = if !init_source_paths.is_empty() {
-            &*init_source_paths[0]
-        } else {
-            Path::new("<unknown>")
-        };
+        // Open on the recorded file when it is one of the compilation
+        // sources. solc's source 0 is whichever file sorted first, which is
+        // often an import (`Lib.sol` before `Main.sol`), not the file the
+        // user asked to record. The on-chain route labels the program with
+        // the transaction identity: it opens on the file it names, or on that
+        // of the first line that runs, which is where the contract is declared.
+        let main_index = self
+            .opening_source
+            .or_else(|| recorded_source_index(&self.program, init_source_paths))
+            .or_else(|| {
+                let artifacts = initial_artifacts?;
+                struct_logs
+                    .iter()
+                    .take_while(|log| log.depth == struct_logs[0].depth)
+                    .find_map(|log| artifacts.location(log.pc as usize))
+                    .map(|location| location.file_index as usize)
+            })
+            .unwrap_or(usize::MAX);
+        let main_path = init_source_paths
+            .get(main_index)
+            .map(|p| p.as_path())
+            .unwrap_or_else(|| Path::new("<unknown>"));
         // M14: register the main source path with its per-line byte
         // counts BEFORE `TraceWriter::start` — see the matching
         // single-contract path in `record_from_structlog` for the
         // rationale (start() interns the path with empty line-lengths
         // and subsequent line-length registrations are silently
         // dropped).
-        if !init_source_paths.is_empty()
-            && let Some(src) = init_source_contents.first()
-        {
+        if let Some(src) = init_source_contents.get(main_index) {
             self.ensure_path_with_line_lengths(main_path, src.as_str());
         }
         TraceWriter::start(&mut *self.writer, main_path, Line(1));
-
-        let uint256_type_id =
-            TypeId(TraceWriter::ensure_type_id(&mut *self.writer, TypeKind::Int, "uint256").0);
+        // Why the frame that runs `key` will have no steps.
+        let no_steps = |key: &Address, what: &str| -> Option<String> {
+            registry
+                .unknown_reason(key)
+                .map(str::to_string)
+                .or_else(|| {
+                    registry.get(key).is_none().then(|| {
+                        format!("{what} has no known source, so its steps are not recorded")
+                    })
+                })
+        };
+        if let Some(reason) = no_steps(&entry_key, "the code that the transaction calls") {
+            TraceWriter::register_special_event(
+                &mut *self.writer,
+                EventLogKind::EvmEvent,
+                "NoSource",
+                &reason,
+            );
+        }
+        for (label, text) in std::mem::take(&mut self.source_notes) {
+            TraceWriter::register_special_event(
+                &mut *self.writer,
+                EventLogKind::EvmEvent,
+                label,
+                &text,
+            );
+        }
 
         // ---------- mutable "current context" pointers ----------
         // We track the current source-map context as owned data on a stack
@@ -1401,19 +1513,33 @@ impl EvmRecorder {
         // the address and re-look up at every depth change.
 
         struct FrameContext {
+            /// What the registry knows the frame's code by. See
+            /// [`ContractRegistry::code_key`].
             address: Address,
             /// Whether this frame was entered via DELEGATECALL.
             is_delegate: bool,
             /// Proxy address for DELEGATECALL frames (for storage lookup).
             delegate_proxy: Option<Address>,
+            /// The storage this frame reads and writes.
+            storage: OwnerId,
+            /// Point to undo storage writes to when this frame fails.
+            storage_mark: usize,
+            /// Whether this frame runs a constructor (CREATE / CREATE2).
+            is_create: bool,
         }
 
+        // Storage values belong to a contract, not to a call frame: `x = 1;
+        // this.setX(5)` must still show 5 after the inner frame returns.
+        let mut storage = StorageState::new(std::mem::take(&mut self.initial_storage));
+
         let mut frame_stack: Vec<FrameContext> = vec![FrameContext {
-            address: contract_address,
+            address: entry_key,
             is_delegate: false,
             delegate_proxy: None,
+            storage: storage.owner_at(contract_address),
+            storage_mark: storage.mark(),
+            is_create: false,
         }];
-
         // Helper closure: resolve current source info from registry given the
         // top-of-frame-stack entry.
         // Returns (source_map, pc_to_idx, source_paths_strings, source_contents_strings,
@@ -1423,35 +1549,18 @@ impl EvmRecorder {
         let mut call_tree = CallTree::new(contract_address);
         let mut prev_depth: u64 = 1;
         let mut prev_line: Option<(i32, u32, u32)> = None; // (file_index, line, column)
-        let mut stack_trackers: Vec<StackTracker> = Vec::new();
-        // Parallel memory trackers, indexed identically to `stack_trackers`.
-        let mut memory_trackers: Vec<MemoryTracker> = Vec::new();
+        // Same jump-frame / dispatcher-entry tracking as `record_from_structlog`,
+        // so a single-contract recording through this path stays identical.
+        let mut dispatcher_entry_seen = false;
+        let mut jump_frames: Vec<Vec<JumpFrame>> = Vec::new();
+        // Per source map: the functions that may stand for another one.
+        let mut merged_by_map = std::collections::HashMap::new();
+        let none_merged = std::collections::HashSet::new();
+        let mut trackers: Vec<LocalsTracker> = Vec::new();
+        let mut shown = std::collections::HashMap::new();
+        let mut arguments = std::collections::HashMap::new();
 
-        // Storage variable carry-forward per call frame.  Each entry in the
-        // Vec corresponds to an EVM call depth (depth 1 = index 0).  When a
-        // new call frame is entered, a fresh map is pushed; when a frame is
-        // exited, its map is popped.
-        // A BTreeMap, not a HashMap: the set is re-emitted at every source-line
-        // step, so its iteration order is the order variables are interned and
-        // written. A HashMap's order is per process, and two runs over the same
-        // replay wrote two different containers for it.
-        let mut storage_states: Vec<std::collections::BTreeMap<String, ValueRecord>> =
-            vec![std::collections::BTreeMap::new()];
-
-        // Raw-slot index per call frame (mirror of `storage_states` but
-        // keyed by storage slot number) so we can assemble compound
-        // `Sequence`/`Struct` snapshots after each SSTORE — see the
-        // single-contract path for rationale.
-        let mut slot_values_per_frame: Vec<
-            std::collections::HashMap<u64, alloy::primitives::U256>,
-        > = vec![std::collections::HashMap::new()];
-
-        // Mapping slot resolver per frame (M11 category 2).  Mirrors
-        // the single-contract `mapping_slot_names` cache.
-        let mut mapping_slot_names_per_frame: Vec<
-            std::collections::HashMap<alloy::primitives::U256, String>,
-        > = vec![std::collections::HashMap::new()];
-
+        let undone = undone_events(struct_logs);
         for (i, log) in struct_logs.iter().enumerate() {
             let pc = log.pc as usize;
 
@@ -1467,7 +1576,7 @@ impl EvmRecorder {
                 let prev_stack = prev_log.and_then(|l| l.stack.as_ref());
 
                 let (target_addr, call_ty, is_delegate, delegate_proxy) = match prev_op {
-                    "CALL" | "CALLCODE" => {
+                    "CALL" => {
                         // Stack (top-to-bottom): gas, addr, value, argsOffset, argsLen, retOffset, retLen
                         // addr is at index stack.len()-2 (second from top)
                         let addr = prev_stack
@@ -1479,7 +1588,8 @@ impl EvmRecorder {
                             .unwrap_or(Address::ZERO);
                         (addr, CallType::Call, false, None)
                     }
-                    "DELEGATECALL" => {
+                    // Both run the target's code on the caller's storage.
+                    "DELEGATECALL" | "CALLCODE" => {
                         // Stack: gas, addr, argsOffset, argsLen, retOffset, retLen
                         let addr = prev_stack
                             .and_then(|s| s.get(s.len().wrapping_sub(2)))
@@ -1488,11 +1598,18 @@ impl EvmRecorder {
                                 Address::from_slice(&bytes[12..])
                             })
                             .unwrap_or(Address::ZERO);
+                        // A delegated frame that delegates again still uses
+                        // the storage of the first caller.
                         let proxy = frame_stack
                             .last()
-                            .map(|f| f.address)
+                            .map(|f| f.delegate_proxy.unwrap_or(f.address))
                             .unwrap_or(Address::ZERO);
-                        (addr, CallType::DelegateCall, true, Some(proxy))
+                        let call_ty = if prev_op == "CALLCODE" {
+                            CallType::Call
+                        } else {
+                            CallType::DelegateCall
+                        };
+                        (addr, call_ty, true, Some(proxy))
                     }
                     "STATICCALL" => {
                         // Stack: gas, addr, argsOffset, argsLen, retOffset, retLen
@@ -1509,13 +1626,17 @@ impl EvmRecorder {
                     // `onchain::initcode_address`, recomputed here from the creating step's
                     // memory so the frame and the registry agree with no side table.
                     "CREATE" => (
-                        create_frame_address(prev_log),
+                        registry
+                            .creation_key(i - 1)
+                            .unwrap_or_else(|| create_frame_address(prev_log)),
                         CallType::Create,
                         false,
                         None,
                     ),
                     "CREATE2" => (
-                        create_frame_address(prev_log),
+                        registry
+                            .creation_key(i - 1)
+                            .unwrap_or_else(|| create_frame_address(prev_log)),
                         CallType::Create2,
                         false,
                         None,
@@ -1524,10 +1645,19 @@ impl EvmRecorder {
                 };
 
                 call_tree.enter_call(target_addr, call_ty, i);
+                let is_create = matches!(prev_op, "CREATE" | "CREATE2");
+                let frame_storage = match frame_stack.last() {
+                    Some(caller) if is_delegate => caller.storage,
+                    _ if is_create => storage.new_contract(),
+                    _ => storage.owner_at(target_addr),
+                };
                 frame_stack.push(FrameContext {
-                    address: target_addr,
+                    address: registry.code_key(i, target_addr),
                     is_delegate,
                     delegate_proxy,
+                    storage: frame_storage,
+                    storage_mark: storage.mark(),
+                    is_create,
                 });
 
                 // Reset prev_line so the first step in the new frame is always
@@ -1537,20 +1667,26 @@ impl EvmRecorder {
 
                 // Emit a trace call event for the new frame.
                 let fn_name = format!("external_call_depth_{}", log.depth);
-                let call_path = prev_line
-                    .and_then(|(fi, _, _)| {
-                        // Use the source paths from the *caller* frame (still at prev_depth).
-                        let caller_addr = frame_stack
-                            .get(frame_stack.len().saturating_sub(2))
-                            .map(|f| f.address)
-                            .unwrap_or(contract_address);
-                        registry
-                            .get(&caller_addr)
-                            .and_then(|a| a.source_paths.get(fi as usize))
-                            .map(|p| p.as_path())
-                    })
-                    .unwrap_or(main_path);
-                let call_line = prev_line.map(|(_, l, _)| Line(l as i64)).unwrap_or(Line(0));
+                // Its place is where the called contract is declared, which the
+                // first instruction of its code maps to.
+                let callee = frame_stack.last().and_then(|f| registry.get(&f.address));
+                let declared = callee.and_then(|artifacts| {
+                    let location = artifacts.location(pc)?;
+                    let file = location.file_index as usize;
+                    let path = artifacts.source_paths.get(file)?;
+                    Some((
+                        path.as_path(),
+                        artifacts.source_contents.get(file)?,
+                        location,
+                    ))
+                });
+                let (call_path, call_line) = match declared {
+                    Some((path, contents, location)) => {
+                        self.ensure_path_with_line_lengths(path, contents);
+                        (path, Line(location.line as i64))
+                    }
+                    None => (Path::new("<unknown>"), Line(0)),
+                };
                 let fn_id = TraceWriter::ensure_function_id(
                     &mut *self.writer,
                     &fn_name,
@@ -1558,46 +1694,65 @@ impl EvmRecorder {
                     call_line,
                 );
                 TraceWriter::register_call(&mut *self.writer, fn_id, vec![]);
-
-                while stack_trackers.len() < log.depth as usize {
-                    stack_trackers.push(StackTracker::new());
-                }
-                while memory_trackers.len() < log.depth as usize {
-                    memory_trackers.push(MemoryTracker::new());
-                }
-                // Fresh storage state for the new call frame.
-                while storage_states.len() < log.depth as usize {
-                    storage_states.push(std::collections::BTreeMap::new());
-                }
-                while slot_values_per_frame.len() < log.depth as usize {
-                    slot_values_per_frame.push(std::collections::HashMap::new());
-                }
-                while mapping_slot_names_per_frame.len() < log.depth as usize {
-                    mapping_slot_names_per_frame.push(std::collections::HashMap::new());
+                // A call without steps would look like one that did nothing.
+                let what = if is_create {
+                    "the constructor of the contract created here".to_string()
+                } else {
+                    format!("the code at {target_addr}")
+                };
+                if let Some(frame) = frame_stack.last()
+                    && let Some(reason) = no_steps(&frame.address, &what)
+                {
+                    TraceWriter::register_special_event(
+                        &mut *self.writer,
+                        EventLogKind::EvmEvent,
+                        "NoSource",
+                        &reason,
+                    );
                 }
             } else if log.depth < prev_depth {
+                // Returning from an external call.  Mirror the single-contract
+                // path: a caught inner REVERT surfaces as RevertCaught, and
+                // any user jump frames the exited contract left open close
+                // before the external call itself.
+                if i > 0
+                    && let Some(prev_log) = struct_logs.get(i - 1)
+                    && prev_log.depth == prev_depth
+                    && prev_log.op.as_ref() == "REVERT"
+                {
+                    let payload = decode_revert_opcode_payload(
+                        prev_log.stack.as_deref(),
+                        prev_log.memory.as_ref(),
+                    );
+                    let decoded = revert_decode::decode_revert(&payload);
+                    TraceWriter::register_special_event(
+                        &mut *self.writer,
+                        EventLogKind::Error,
+                        "RevertCaught",
+                        &decoded.message,
+                    );
+                }
+
+                // The caller's stack now ends with the result of the call: zero
+                // when it failed, and then the EVM undid its storage writes.
+                let result = log.stack.as_ref().and_then(|s| s.last().copied());
                 let depth_diff = prev_depth - log.depth;
-                for _ in 0..depth_diff {
-                    let ret_val = ValueRecord::Raw {
-                        r: "0x".to_string(),
-                        type_id: uint256_type_id,
-                    };
-                    TraceWriter::register_return(&mut *self.writer, ret_val);
-                    stack_trackers.pop();
-                    memory_trackers.pop();
-                    // Pop the exited frame's storage state (keep root frame).
-                    if storage_states.len() > 1 {
-                        storage_states.pop();
-                    }
-                    if slot_values_per_frame.len() > 1 {
-                        slot_values_per_frame.pop();
-                    }
-                    if mapping_slot_names_per_frame.len() > 1 {
-                        mapping_slot_names_per_frame.pop();
-                    }
+                for popped in 1..=depth_diff {
+                    let open = jump_frames.pop().unwrap_or_default();
+                    close_external_call(open, &mut *self.writer, struct_logs, i);
+                    trackers.pop();
                     call_tree.exit_call(i);
-                    if frame_stack.len() > 1 {
-                        frame_stack.pop();
+                    if frame_stack.len() > 1
+                        && let Some(frame) = frame_stack.pop()
+                        && popped == depth_diff
+                        && let Some(result) = result
+                    {
+                        if result.is_zero() {
+                            storage.undo_to(frame.storage_mark);
+                        } else if frame.is_create {
+                            let created = Address::from_word(result.into());
+                            storage.deployed(frame.storage, created);
+                        }
                     }
                 }
                 // Reset prev_line after returning to the caller frame: the
@@ -1607,24 +1762,26 @@ impl EvmRecorder {
             }
 
             // Ensure trackers are sized for current depth.
-            while stack_trackers.len() < log.depth as usize {
-                stack_trackers.push(StackTracker::new());
+            while trackers.len() < log.depth as usize {
+                trackers.push(LocalsTracker::new());
             }
-            while memory_trackers.len() < log.depth as usize {
-                memory_trackers.push(MemoryTracker::new());
+            while jump_frames.len() < log.depth as usize {
+                jump_frames.push(Vec::new());
             }
             let tracker_idx = (log.depth as usize).saturating_sub(1);
-            let tracker = &mut stack_trackers[tracker_idx];
+            let tracker = &mut trackers[tracker_idx];
+            let jump_frames = &mut jump_frames[tracker_idx];
 
             // ------------------------------------------------------------------
             // Resolve source artifacts for the current call frame
             // ------------------------------------------------------------------
-            let current_addr = frame_stack
+            let frame = frame_stack
                 .last()
-                .map(|f| f.address)
-                .unwrap_or(contract_address);
-            let is_delegate_frame = frame_stack.last().map(|f| f.is_delegate).unwrap_or(false);
-            let delegate_proxy = frame_stack.last().and_then(|f| f.delegate_proxy);
+                .ok_or_else(|| eyre::eyre!("the trace returns from more calls than it enters"))?;
+            let current_addr = frame.address;
+            let is_delegate_frame = frame.is_delegate;
+            let delegate_proxy = frame.delegate_proxy;
+            let frame_storage = frame.storage;
 
             // We need to work with references that may or may not exist.
             // To avoid borrow-checker issues with Option<&T> from registry we
@@ -1678,6 +1835,10 @@ impl EvmRecorder {
                     (None, &[], &[], &[], None, None)
                 }
             };
+            // Code without a source can still write the storage of a contract
+            // that has one, whose layout names what it writes.
+            let cur_storage_layout = cur_storage_layout
+                .or_else(|| delegate_proxy.and_then(|proxy| registry.storage_layout(&proxy)));
             if cur_source_map.is_none() {
                 self.steps_without_artifacts += 1;
             } else {
@@ -1703,10 +1864,18 @@ impl EvmRecorder {
 
             let opcode: Option<u8> = opcode_from_name(log.op.as_ref());
 
-            let source_offset: Option<i32> = cur_source_map
+            let model = cur_solidity_ast.map(|ast| &*ast.locals);
+            let merged = match (model, cur_source_map) {
+                (Some(model), Some(map)) => merged_by_map
+                    .entry(std::ptr::from_ref(map))
+                    .or_insert_with(|| model.merged_functions(map)),
+                _ => &none_merged,
+            };
+            let stack = log.stack.as_deref().unwrap_or(&[]);
+            let at = cur_source_map
                 .and_then(|sm| sm.get_entry_for_pc(pc, cur_pc_to_idx))
-                .filter(|e| e.file_index >= 0)
-                .map(|e| e.offset);
+                .and_then(Range::of_entry);
+            tracker.before(model, at, stack);
 
             // ------------------------------------------------------------------
             // Resolve PC to source location and emit step
@@ -1714,7 +1883,13 @@ impl EvmRecorder {
             let resolved_location = cur_source_map
                 .and_then(|sm| sm.resolve_pc(pc, cur_pc_to_idx, &source_contents_strs));
 
-            if let Some(location) = resolved_location {
+            // The file of a source index that the compilation has none for, as
+            // with code that solc generates, is not known. It is no other file.
+            if let Some(location) = resolved_location
+                && let Some(step_path) = source_paths_paths
+                    .get(location.file_index as usize)
+                    .copied()
+            {
                 let file_idx = location.file_index;
                 let line = location.line;
                 let column = location.column;
@@ -1734,11 +1909,8 @@ impl EvmRecorder {
                 // under column-aware navigation.
                 let current = (file_idx, line, column);
 
-                if prev_line != Some(current) {
-                    let step_path = source_paths_paths
-                        .get(file_idx as usize)
-                        .copied()
-                        .unwrap_or(main_path);
+                let new_step = prev_line != Some(current);
+                if new_step {
                     // Register the source path with its per-line byte
                     // counts (paths.dat Layout A) on first contact.
                     if let Some(src) = source_contents_strs.get(file_idx as usize).copied() {
@@ -1758,99 +1930,88 @@ impl EvmRecorder {
                     // frame on line transitions only; same-line column
                     // transitions share the prior step's variable state.
                     if line_changed {
-                        let ss_idx = (log.depth as usize).saturating_sub(1);
-                        if let Some(ss) = storage_states.get(ss_idx) {
-                            for (svar_name, svar_val) in ss {
-                                TraceWriter::register_variable_with_full_value(
-                                    &mut *self.writer,
-                                    svar_name,
-                                    svar_val.clone(),
-                                );
+                        for (svar_name, svar_val) in storage.variables(frame_storage) {
+                            if tracker.hides(model, at, svar_name) {
+                                continue;
                             }
+                            TraceWriter::register_variable_with_full_value(
+                                &mut *self.writer,
+                                svar_name,
+                                svar_val.clone(),
+                            );
                         }
                     }
                 }
 
-                // Local variable tracking (M5 logic, applied per-frame).
-                if let Some(op) = opcode {
-                    if let (Some(ast), Some(src_off)) = (cur_solidity_ast, source_offset) {
-                        if let Some(func) = ast.function_at(src_off, file_idx) {
-                            let in_scope = func.vars_in_scope_at(src_off);
-                            let _ = tracker.process_step(op, pc, Some(src_off), &in_scope);
-
-                            // Drive the parallel memory tracker for memory-
-                            // escalated locals.  Decoded memory is only
-                            // needed for MSTORE / MLOAD.
-                            let mtracker = &mut memory_trackers[tracker_idx];
-                            if matches!(op, 0x51..=0x53) {
-                                let pre_stack = log.stack.as_deref().unwrap_or(&[]);
-                                let pre_memory = decode_struct_log_memory(log.memory.as_ref());
-                                let _ = mtracker.process_step(
-                                    op,
-                                    pc as u64,
-                                    Some(src_off),
-                                    &in_scope,
-                                    pre_stack,
-                                    &pre_memory,
-                                );
-                            }
-
-                            if let Some(ref concrete_stack) = log.stack {
-                                for var in &in_scope {
-                                    if let Some(val) =
-                                        tracker.get_variable_value(&var.name, concrete_stack)
-                                    {
-                                        let type_kind = type_kind_for_solidity_type(&var.type_name);
-                                        let type_id = TraceWriter::ensure_type_id(
-                                            &mut *self.writer,
-                                            type_kind,
-                                            &var.type_name,
-                                        );
-                                        let val_record =
-                                            value_record_for_local(val, &var.type_name, type_id);
-                                        TraceWriter::register_variable_with_full_value(
-                                            &mut *self.writer,
-                                            &var.name,
-                                            val_record,
-                                        );
-                                    }
-                                }
-                            }
-                        } else {
-                            let _ = tracker.process_step(op, pc, Some(src_off), &[]);
-                        }
-                    } else {
-                        let _ = tracker.process_step(op, pc, source_offset, &[]);
-                    }
+                // --- Local variables ---
+                // A step shows every local in scope with its value when the
+                // step begins, and again each value an instruction of the
+                // step changes. A log's stack and memory are the state before
+                // its instruction, the next log's the state after it.
+                if new_step {
+                    shown = std::mem::take(&mut arguments);
+                    let memory = log.memory.as_deref();
+                    let mut readings =
+                        tracker.readings(&mut *self.writer, model, at, stack, memory);
+                    // The step that enters a function has its arguments
+                    // from the call, also where slots cannot be followed.
+                    readings.retain(|r| {
+                        !matches!(r.value, ValueRecord::Error { .. })
+                            || !shown.contains_key(&r.name)
+                    });
+                    record_locals(&mut *self.writer, readings, &mut shown);
+                }
+                let next = struct_logs.get(i + 1).filter(|n| n.depth == log.depth);
+                let next_stack = next.and_then(|n| n.stack.as_deref());
+                let written = tracker.after(model, at, opcode, stack, next_stack);
+                if (written || (writes_memory(&log.op) && tracker.memory_in_scope(model, at)))
+                    && let (Some(next), Some(next_stack)) = (next, next_stack)
+                {
+                    let memory = next.memory.as_deref();
+                    let readings =
+                        tracker.readings(&mut *self.writer, model, at, next_stack, memory);
+                    record_locals(&mut *self.writer, readings, &mut shown);
                 }
 
-                // Jump type: internal calls / returns.
+                // Jump type: internal calls / returns.  Generated-code
+                // jumps are tracked but not recorded as user calls, matching
+                // `record_from_structlog`.
                 if let Some(entry) =
                     cur_source_map.and_then(|sm| sm.get_entry_for_pc(pc, cur_pc_to_idx))
                 {
                     match entry.jump_type {
                         JumpType::Into => {
-                            // Resolve the target function name via the
-                            // Solidity AST (mirror of the single-contract
-                            // path).  Lookahead handles solc-generated
-                            // function prologues (JUMPDEST + PUSH/POP) that
-                            // sit at the head of every internal function and
-                            // typically have no source map entry.
-                            let mut target_fn = cur_source_map.and_then(|source_map| {
-                                resolve_internal_call_target(
+                            if let Some(source_map) = cur_source_map
+                                && jump_lands_in_generated_code(
                                     struct_logs,
                                     i,
                                     source_map,
                                     cur_pc_to_idx,
+                                    source_contents_strs.len(),
                                     cur_solidity_ast,
                                 )
-                            });
-                            // Category 1 (M11): fall back to the JUMP's
-                            // *enclosing* user function when post-jump
-                            // lookahead lands in compiler-generated code.
-                            if target_fn.is_none() {
-                                target_fn = cur_source_map.and_then(|source_map| {
-                                    resolve_enclosing_function_for_jump(
+                            {
+                                jump_frames.push(JumpFrame::Generated);
+                                tracker.enter_helper();
+                            } else {
+                                jump_frames.push(JumpFrame::User);
+                                let target = next
+                                    .and_then(|n| {
+                                        cur_source_map?
+                                            .get_entry_for_pc(n.pc as usize, cur_pc_to_idx)
+                                    })
+                                    .and_then(Range::of_entry);
+                                let target = target.filter(|t| !merged.contains(t));
+                                tracker.enter_function(model, target, log.stack.as_deref());
+
+                                // Resolve the target function name via the
+                                // Solidity AST (mirror of the single-contract
+                                // path).  Lookahead handles solc-generated
+                                // function prologues (JUMPDEST + PUSH/POP) that
+                                // sit at the head of every internal function and
+                                // typically have no source map entry.
+                                let mut target_fn = cur_source_map.and_then(|source_map| {
+                                    resolve_internal_call_target(
                                         struct_logs,
                                         i,
                                         source_map,
@@ -1858,195 +2019,156 @@ impl EvmRecorder {
                                         cur_solidity_ast,
                                     )
                                 });
-                            }
-                            let fn_name = {
-                                if let Some(target_fn) = target_fn {
-                                    cur_solidity_ast
-                                        .map(|ast| ast.qualified_function_name(target_fn))
-                                        .unwrap_or_else(|| target_fn.name.clone())
-                                } else if let Some(next_log) = struct_logs.get(i + 1) {
-                                    let next_pc = next_log.pc as usize;
-                                    if let Some(next_loc) = cur_source_map.and_then(|sm| {
-                                        sm.resolve_pc(next_pc, cur_pc_to_idx, &source_contents_strs)
-                                    }) {
-                                        format!("fn_at_{}:{}", next_loc.file_index, next_loc.line)
-                                    } else {
-                                        format!("fn_at_pc_{}", next_log.pc)
-                                    }
-                                } else {
-                                    "unknown_fn".to_string()
+                                // Category 1 (M11): fall back to the JUMP's
+                                // *enclosing* user function when post-jump
+                                // lookahead lands in compiler-generated code.
+                                if target_fn.is_none() {
+                                    target_fn = cur_source_map.and_then(|source_map| {
+                                        resolve_enclosing_function_for_jump(
+                                            struct_logs,
+                                            i,
+                                            source_map,
+                                            cur_pc_to_idx,
+                                            cur_solidity_ast,
+                                        )
+                                    });
                                 }
-                            };
+                                let is_named = target_fn.is_some();
+                                let is_merged = target_fn
+                                    .is_some_and(|f| merged.contains(&Range::of_source(&f.src)));
+                                if is_merged {
+                                    target_fn = None;
+                                }
+                                let fn_name = {
+                                    if is_merged {
+                                        UNKNOWN_FUNCTION.to_string()
+                                    } else if let Some(target_fn) = target_fn {
+                                        cur_solidity_ast
+                                            .map(|ast| ast.qualified_function_name(target_fn))
+                                            .unwrap_or_else(|| target_fn.name.clone())
+                                    } else if let Some(next_log) = struct_logs.get(i + 1) {
+                                        let next_pc = next_log.pc as usize;
+                                        if let Some(next_loc) = cur_source_map.and_then(|sm| {
+                                            sm.resolve_pc(
+                                                next_pc,
+                                                cur_pc_to_idx,
+                                                &source_contents_strs,
+                                            )
+                                        }) {
+                                            format!(
+                                                "fn_at_{}:{}",
+                                                next_loc.file_index, next_loc.line
+                                            )
+                                        } else {
+                                            format!("fn_at_pc_{}", next_log.pc)
+                                        }
+                                    } else {
+                                        UNKNOWN_FUNCTION.to_string()
+                                    }
+                                };
 
-                            let fn_path = source_paths_paths
-                                .get(file_idx as usize)
-                                .copied()
-                                .unwrap_or(main_path);
-                            let fn_id = TraceWriter::ensure_function_id(
-                                &mut *self.writer,
-                                &fn_name,
-                                fn_path,
-                                Line(line as i64),
-                            );
-                            stage_internal_call_args(
-                                &mut *self.writer,
-                                tracker,
-                                target_fn,
-                                log.stack.as_deref(),
-                                1,
-                            );
-                            TraceWriter::register_call(&mut *self.writer, fn_id, vec![]);
+                                let fn_id = TraceWriter::ensure_function_id(
+                                    &mut *self.writer,
+                                    &fn_name,
+                                    step_path,
+                                    Line(line as i64),
+                                );
+                                arguments = stage_internal_call_args(
+                                    &mut *self.writer,
+                                    tracker,
+                                    model,
+                                    target_fn,
+                                    log,
+                                );
+                                TraceWriter::register_call(&mut *self.writer, fn_id, vec![]);
+                                if !dispatcher_entry_seen {
+                                    dispatcher_entry_seen = true;
+                                    if is_named {
+                                        TraceWriter::mark_current_call_as_entry(&mut *self.writer)
+                                            .map_err(|error| eyre::eyre!("{error}"))?;
+                                    }
+                                }
+                            }
                         }
                         JumpType::OutOf => {
-                            let ret_val = ValueRecord::Raw {
-                                r: "0x".to_string(),
-                                type_id: uint256_type_id,
-                            };
-                            TraceWriter::register_return(&mut *self.writer, ret_val);
-                            tracker.reset();
+                            close_jump_frame(jump_frames, &mut *self.writer, tracker, model, log);
                         }
                         JumpType::Regular => {}
                     }
                 }
-            } else if let Some(op) = opcode {
-                let _ = tracker.process_step(op, pc, source_offset, &[]);
-            }
-
-            // ------------------------------------------------------------------
-            // KECCAK256 (SHA3): record mapping-slot derivations
-            // (mirror of single-contract path; M11 category 2,
-            // including nested-mapping recursion).
-            // ------------------------------------------------------------------
-            if matches!(log.op.as_ref(), "KECCAK256" | "SHA3")
-                && let (Some(stack), Some(layout)) = (log.stack.as_ref(), cur_storage_layout)
-                && stack.len() >= 2
-            {
-                let offset = stack[stack.len() - 1];
-                let size = stack[stack.len() - 2];
-                if size == alloy::primitives::U256::from(64u64)
-                    && let Some(off_us) = usize::try_from(offset).ok()
+            } else {
+                let next = struct_logs.get(i + 1).filter(|n| n.depth == log.depth);
+                let next_stack = next.and_then(|n| n.stack.as_deref());
+                tracker.after(model, at, opcode, stack, next_stack);
+                // Jumps inside code with no user source (solc's generated
+                // helpers) still open and close frames: the `[out]` of a
+                // helper entered from user code is here.
+                if let Some(entry) =
+                    cur_source_map.and_then(|sm| sm.get_entry_for_pc(pc, cur_pc_to_idx))
                 {
-                    let memory_bytes = decode_struct_log_memory(log.memory.as_ref());
-                    let end = off_us.saturating_add(64);
-                    if end <= memory_bytes.len() {
-                        let input = &memory_bytes[off_us..end];
-                        let key_bytes: [u8; 32] = input[..32].try_into().unwrap();
-                        let slot_bytes: [u8; 32] = input[32..].try_into().unwrap();
-                        let base_slot_u256 = alloy::primitives::U256::from_be_bytes(slot_bytes);
-                        let derived_slot = keccak256_u256(input);
-
-                        let mn_idx = (log.depth as usize).saturating_sub(1);
-                        while mapping_slot_names_per_frame.len() <= mn_idx {
-                            mapping_slot_names_per_frame.push(std::collections::HashMap::new());
+                    match entry.jump_type {
+                        JumpType::Into => {
+                            jump_frames.push(JumpFrame::Generated);
+                            tracker.enter_helper();
                         }
-
-                        if let Ok(base_slot_u64) = u64::try_from(base_slot_u256)
-                            && let Some((mapping_label, key_type_label)) =
-                                layout.mapping_at_base(base_slot_u64)
-                        {
-                            let key_repr = format_mapping_key(&key_type_label, &key_bytes);
-                            mapping_slot_names_per_frame[mn_idx]
-                                .insert(derived_slot, format!("{mapping_label}[{key_repr}]"));
-                        } else if let Some(parent_name) = mapping_slot_names_per_frame[mn_idx]
-                            .get(&base_slot_u256)
-                            .cloned()
-                        {
-                            let key_repr = format_mapping_key("address", &key_bytes);
-                            mapping_slot_names_per_frame[mn_idx]
-                                .insert(derived_slot, format!("{parent_name}[{key_repr}]"));
+                        JumpType::OutOf => {
+                            close_jump_frame(jump_frames, &mut *self.writer, tracker, model, log)
                         }
+                        JumpType::Regular => {}
                     }
                 }
             }
 
             // ------------------------------------------------------------------
-            // SSTORE: decode storage writes using current frame's storage layout
+            // Storage: KECCAK256 derives the slots of mapping values and
+            // dynamic array elements, SLOAD shows a slot's value, and SSTORE
+            // changes it.
             // ------------------------------------------------------------------
-            if log.op.as_ref() == "SSTORE"
-                && let Some(ref stack) = log.stack
-                && stack.len() >= 2
-            {
-                let slot = stack[stack.len() - 1];
-                let value = stack[stack.len() - 2];
-
-                let slot_decimal = slot.to_string();
-
-                let mn_idx = (log.depth as usize).saturating_sub(1);
-                let mapped_name = mapping_slot_names_per_frame
-                    .get(mn_idx)
-                    .and_then(|m| m.get(&slot).cloned());
-                let var_name = cur_storage_layout
-                    .and_then(|sl| sl.resolve_slot(&slot_decimal))
-                    .map(|entry| entry.label.clone())
-                    .or(mapped_name)
-                    .or_else(|| {
-                        slot_decimal.parse::<u64>().ok().and_then(|s| {
-                            cur_storage_layout.and_then(|sl| {
-                                sl.struct_member_at(s)
-                                    .map(|(parent, member)| format!("{parent}.{member}"))
-                            })
-                        })
-                    })
-                    .or_else(|| {
-                        slot_decimal.parse::<u64>().ok().and_then(|s| {
-                            cur_storage_layout.and_then(|sl| {
-                                sl.array_element_at(s)
-                                    .map(|(parent, idx)| format!("{parent}[{idx}]"))
-                            })
-                        })
-                    })
-                    .unwrap_or_else(|| format!("storage[{}]", slot_decimal));
-
-                let type_name = cur_storage_layout
-                    .and_then(|sl| sl.resolve_slot(&slot_decimal))
-                    .and_then(|entry| {
-                        cur_storage_layout
-                            .and_then(|sl| sl.type_info(entry))
-                            .map(|ti| ti.label.clone())
-                    })
-                    .unwrap_or_else(|| "uint256".to_string());
-
-                let type_id =
-                    TraceWriter::ensure_type_id(&mut *self.writer, TypeKind::Int, &type_name);
-                let val = value_record_for_local(value, &type_name, type_id);
-                // Cache for carry-forward to subsequent steps in this frame.
-                let ss_idx = (log.depth as usize).saturating_sub(1);
-                while storage_states.len() <= ss_idx {
-                    storage_states.push(std::collections::BTreeMap::new());
+            match (log.op.as_ref(), log.stack.as_deref()) {
+                ("KECCAK256" | "SHA3", Some([.., size, offset])) => {
+                    if let (Some(layout), Ok(offset), Ok(size @ (32 | 64))) = (
+                        cur_storage_layout,
+                        usize::try_from(*offset),
+                        usize::try_from(*size),
+                    ) {
+                        let memory = decode_struct_log_memory(log.memory.as_ref());
+                        if let Some(input) = memory.get(offset..offset.saturating_add(size)) {
+                            storage.hashed(frame_storage, layout, input);
+                        }
+                    }
                 }
-                while slot_values_per_frame.len() <= ss_idx {
-                    slot_values_per_frame.push(std::collections::HashMap::new());
-                }
-                storage_states[ss_idx].insert(var_name.clone(), val.clone());
-                TraceWriter::register_variable_with_full_value(&mut *self.writer, &var_name, val);
-
-                // --- Compound (Sequence / Struct) snapshot ---
-                if let (Ok(slot_u64), Some(layout)) =
-                    (slot_decimal.parse::<u64>(), cur_storage_layout)
-                {
-                    slot_values_per_frame[ss_idx].insert(slot_u64, value);
-                    if let Some((parent, parent_ti, slot_count)) =
-                        layout.containing_compound(slot_u64)
+                ("SLOAD", Some([.., slot])) => {
+                    if let Some(next) = struct_logs.get(i + 1)
+                        && next.depth == log.depth
+                        && let Some(value) = next.stack.as_ref().and_then(|s| s.last())
                     {
-                        let base_slot: u64 = parent.slot.parse().unwrap_or(0);
-                        if let Some(compound) = build_compound_value(
-                            &mut *self.writer,
-                            layout,
-                            parent,
-                            parent_ti,
-                            base_slot,
-                            slot_count,
-                            &slot_values_per_frame[ss_idx],
-                        ) {
-                            storage_states[ss_idx].insert(parent.label.clone(), compound.clone());
+                        storage.loaded(frame_storage, *slot, *value);
+                    }
+                }
+                ("SSTORE", Some([.., value, slot])) => {
+                    let changed = storage.stored(
+                        &mut *self.writer,
+                        frame_storage,
+                        cur_storage_layout,
+                        *slot,
+                        *value,
+                    );
+                    // Without a source the frame has no step of its own, and the
+                    // values would appear on the caller's.
+                    if cur_source_map.is_some() {
+                        for (name, value) in changed {
+                            if tracker.hides(model, at, &name) {
+                                continue;
+                            }
                             TraceWriter::register_variable_with_full_value(
                                 &mut *self.writer,
-                                &parent.label,
-                                compound,
+                                &name,
+                                value,
                             );
                         }
                     }
                 }
+                _ => {}
             }
 
             // ------------------------------------------------------------------
@@ -2058,10 +2180,8 @@ impl EvmRecorder {
             // `data` segment (read out of memory) per the M10 LOG{n}
             // ABI-decoding pin.
             // ------------------------------------------------------------------
-            if let Some(content) =
-                build_log_event_content(log.op.as_ref(), log.stack.as_deref(), log.memory.as_ref())
-            {
-                let metadata = log.op.as_ref().to_string();
+            if let Some(content) = build_log_event_content(struct_logs, i) {
+                let metadata = event_label(log.op.as_ref(), undone.contains(&i));
                 TraceWriter::register_special_event(
                     &mut *self.writer,
                     EventLogKind::EvmEvent,
@@ -2077,7 +2197,7 @@ impl EvmRecorder {
                 TraceWriter::register_special_event(
                     &mut *self.writer,
                     EventLogKind::EvmEvent,
-                    "SELFDESTRUCT",
+                    &event_label("SELFDESTRUCT", undone.contains(&i)),
                     &content,
                 );
             }
@@ -2096,6 +2216,7 @@ impl EvmRecorder {
 
             prev_depth = log.depth;
         }
+        close_unfinished_calls(&jump_frames, &mut *self.writer);
 
         Ok(call_tree)
     }
@@ -2164,7 +2285,8 @@ fn decode_struct_log_memory(memory: Option<&Vec<String>>) -> Vec<u8> {
     out
 }
 
-/// Read the revert payload from a `REVERT` structLog entry.
+/// Read the revert payload from a `REVERT` structLog entry. `RETURN` has the
+/// same arguments, so this reads its data too.
 ///
 /// `REVERT` pops two arguments off the stack — `offset` (top) and
 /// `size` (next) — and copies that range out of EVM memory as the
@@ -2178,7 +2300,7 @@ fn decode_struct_log_memory(memory: Option<&Vec<String>>) -> Vec<u8> {
 /// fully captured (truncated memory) — `decode_revert` handles the
 /// empty case as `RevertEmpty`, which is what tx-level reverts with
 /// no payload also surface as.
-fn decode_revert_opcode_payload(
+pub fn decode_revert_opcode_payload(
     stack: Option<&[alloy::primitives::U256]>,
     memory: Option<&Vec<String>>,
 ) -> Vec<u8> {
@@ -2292,36 +2414,62 @@ fn precompile_name_for_address(addr_lower160: u64) -> Option<&'static str> {
     }
 }
 
+/// Initcode bytes a CREATE / CREATE2 frame will run, reconstructed from the
+/// creating step's stack (`offset` and `size`, below `value`) and memory.
+/// Bytes past the memory's current end read as zero, exactly as the EVM
+/// expands memory for the copy.  `None` when the step carries no memory
+/// (a replay run with `--no-memory`).
+pub fn create_frame_initcode(prev_log: Option<&StructLog>) -> Option<Vec<u8>> {
+    let log = prev_log?;
+    let (stack, words) = (log.stack.as_ref()?, log.memory.as_ref()?);
+    if stack.len() < 3 {
+        return None;
+    }
+    let as_usize = |v: &alloy::primitives::U256| usize::try_from(*v).ok();
+    let offset = as_usize(&stack[stack.len() - 2])?;
+    let size = as_usize(&stack[stack.len() - 3])?;
+    let memory: Vec<u8> = words
+        .iter()
+        .flat_map(|w| alloy::hex::decode(w).unwrap_or_default())
+        .collect();
+    Some(
+        (offset..offset.saturating_add(size))
+            .map(|i| memory.get(i).copied().unwrap_or(0))
+            .collect(),
+    )
+}
+
 /// The address a CREATE / CREATE2 frame's initcode is registered under, from the
 /// creating step: its stack names the initcode's `offset` and `size` (below `value`),
 /// and its memory holds the bytes.  Bytes past the memory's current end read as zero,
 /// exactly as the EVM expands memory for the copy.  `Address::ZERO`, the old
 /// placeholder, when the step carries no memory (a replay run with `--no-memory`).
-pub(crate) fn create_frame_address(prev_log: Option<&StructLog>) -> Address {
-    let Some(log) = prev_log else {
-        return Address::ZERO;
-    };
-    let (Some(stack), Some(words)) = (log.stack.as_ref(), log.memory.as_ref()) else {
-        return Address::ZERO;
-    };
-    if stack.len() < 3 {
-        return Address::ZERO;
+pub fn create_frame_address(prev_log: Option<&StructLog>) -> Address {
+    match create_frame_initcode(prev_log) {
+        Some(init_code) => crate::onchain::initcode_address(&init_code),
+        None => Address::ZERO,
     }
-    let as_usize = |v: &alloy::primitives::U256| usize::try_from(*v).ok();
-    let (Some(offset), Some(size)) = (
-        as_usize(&stack[stack.len() - 2]),
-        as_usize(&stack[stack.len() - 3]),
-    ) else {
-        return Address::ZERO;
-    };
-    let memory: Vec<u8> = words
+}
+
+/// Index of the recorded source in solc order. `None` when the program
+/// label is not one of those files (the on-chain route).
+fn recorded_source_index(program: &str, source_paths: &[PathBuf]) -> Option<usize> {
+    let program_path = Path::new(program);
+    source_paths
         .iter()
-        .flat_map(|w| alloy::hex::decode(w).unwrap_or_default())
-        .collect();
-    let init_code: Vec<u8> = (offset..offset.saturating_add(size))
-        .map(|i| memory.get(i).copied().unwrap_or(0))
-        .collect();
-    crate::onchain::initcode_address(&init_code)
+        .position(|p| {
+            p == program_path
+                || p.ends_with(program_path)
+                || program_path.ends_with(p)
+                || p.file_name() == program_path.file_name()
+                    && program_path.components().count() == 1
+        })
+        .or_else(|| {
+            let canon_program = program_path.canonicalize().ok()?;
+            source_paths
+                .iter()
+                .position(|p| p.canonicalize().ok().as_ref() == Some(&canon_program))
+        })
 }
 
 /// Detect a CALL / STATICCALL / DELEGATECALL targeting one of the EVM
@@ -2378,16 +2526,80 @@ fn build_precompile_event_content(
     Some(("Precompile", content))
 }
 
-fn build_log_event_content(
-    op: &str,
-    stack: Option<&[alloy::primitives::U256]>,
-    memory: Option<&Vec<String>>,
-) -> Option<String> {
-    let log_num: u32 = op.strip_prefix("LOG").and_then(|n| n.parse().ok())?;
-    if log_num > 4 {
-        return None;
+/// How the metadata of an event names it: by its opcode, and by the fact that
+/// the EVM undid it, so that it is not in the receipt.
+fn event_label(op: &str, undone: bool) -> String {
+    if undone {
+        format!("{op} (undone: the call failed)")
+    } else {
+        op.to_string()
     }
-    let stack = stack?;
+}
+
+/// Indexes of the LOG and SELFDESTRUCT steps whose effect the EVM undid,
+/// because their call or one around it failed.
+fn undone_events(struct_logs: &[StructLog]) -> std::collections::HashSet<usize> {
+    let mut undone = std::collections::HashSet::new();
+    // For each open frame, its events and those of the calls it made.
+    let mut frames: Vec<Vec<usize>> = vec![Vec::new()];
+    let mut previous = struct_logs.first().map_or(1, |log| log.depth);
+    for (i, log) in struct_logs.iter().enumerate() {
+        for _ in previous..log.depth {
+            frames.push(Vec::new());
+        }
+        // The caller's stack ends with the result of the call, zero for a
+        // failure. A frame that ended together with its caller failed too.
+        let failed = log
+            .stack
+            .as_ref()
+            .and_then(|s| s.last())
+            .is_some_and(|result| result.is_zero());
+        for _ in log.depth..previous {
+            let events = frames.pop().unwrap_or_default();
+            match frames.last_mut() {
+                Some(caller) if !failed => caller.extend(events),
+                _ => undone.extend(events),
+            }
+        }
+        if log.op.starts_with("LOG") || log.op == "SELFDESTRUCT" {
+            match frames.last_mut() {
+                Some(frame) => frame.push(i),
+                None => frames.push(vec![i]),
+            }
+        }
+        previous = log.depth;
+    }
+    // The transaction itself. Any other last opcode is one that failed.
+    let succeeded = struct_logs.last().is_none_or(|log| {
+        log.error.is_none() && matches!(log.op.as_ref(), "STOP" | "RETURN" | "SELFDESTRUCT")
+    });
+    if !succeeded {
+        undone.extend(frames.into_iter().flatten());
+    }
+    undone
+}
+
+/// The gas price of one byte of LOG data.
+const LOG_DATA_GAS: u64 = 8;
+
+/// The zeros that a LOG adds to memory are shown up to this many bytes. More
+/// are counted as not available.
+const SHOWN_ADDED_ZEROS: usize = 1 << 20;
+
+/// Returns `None` too for a LOG that failed, for example for lack of gas or in
+/// a static call, because it logged nothing. It is the last step of its frame,
+/// while a LOG that succeeded always has a next step there.
+fn build_log_event_content(struct_logs: &[StructLog], index: usize) -> Option<String> {
+    let log = struct_logs.get(index)?;
+    let log_num: u32 = log
+        .op
+        .strip_prefix("LOG")
+        .and_then(|n| n.parse().ok())
+        .filter(|n| *n <= 4)?;
+    struct_logs
+        .get(index + 1)
+        .filter(|next| next.depth == log.depth)?;
+    let stack = log.stack.as_deref()?;
     let min_stack = 2 + log_num as usize;
     if stack.len() < min_stack {
         return None;
@@ -2403,33 +2615,39 @@ fn build_log_event_content(
     let mut topics = Vec::with_capacity(log_num as usize);
     for t in 0..log_num as usize {
         let topic_idx = stack.len() - 3 - t;
-        topics.push(format!("0x{:x}", stack[topic_idx]));
+        // A topic is 32 bytes, not a number: keep the leading zeros, so the
+        // text equals the topic in the receipt.
+        topics.push(format!("0x{:064x}", stack[topic_idx]));
     }
 
     let mut content = topics.join(", ");
 
-    // Append the non-indexed `data` segment when present.
-    let size_usize = u64::try_from(size)
-        .ok()
-        .and_then(|x| usize::try_from(x).ok());
-    let offset_usize = u64::try_from(offset)
-        .ok()
-        .and_then(|x| usize::try_from(x).ok());
-    if let (Some(size), Some(offset)) = (size_usize, offset_usize)
-        && size > 0
-    {
-        let memory_bytes = decode_struct_log_memory(memory);
-        let end = offset.saturating_add(size);
-        if end <= memory_bytes.len() {
-            let data = &memory_bytes[offset..end];
-            if !content.is_empty() {
-                content.push_str(", ");
-            }
-            content.push_str("0x");
-            for byte in data {
-                use std::fmt::Write as _;
-                let _ = write!(content, "{:02x}", byte);
-            }
+    // Append the non-indexed `data` segment when present. Nothing beyond the
+    // recorded memory is made up: what is missing is counted. The one
+    // exception is space that the LOG itself added to memory. It is zero, and
+    // shown as such when the gas cost of the step covers it.
+    if !size.is_zero() {
+        let mut memory = decode_struct_log_memory(log.memory.as_ref());
+        let end = usize::try_from(offset.saturating_add(size)).unwrap_or(usize::MAX);
+        let paid = log.gas_cost / LOG_DATA_GAS;
+        if log.memory.is_some()
+            && size <= alloy::primitives::U256::from(paid)
+            && end > memory.len()
+            && end - memory.len() <= SHOWN_ADDED_ZEROS
+        {
+            memory.resize(end, 0);
+        }
+        let start = usize::try_from(offset).map_or(memory.len(), |o| o.min(memory.len()));
+        let wanted = usize::try_from(size).unwrap_or(usize::MAX);
+        let held = &memory[start..start.saturating_add(wanted).min(memory.len())];
+        if !content.is_empty() {
+            content.push_str(", ");
+        }
+        content.push_str("0x");
+        content.push_str(&alloy::hex::encode(held));
+        let missing = size - alloy::primitives::U256::from(held.len());
+        if !missing.is_zero() {
+            content.push_str(&format!(" ({missing} bytes not available)"));
         }
     }
 
@@ -2551,4 +2769,58 @@ fn opcode_from_name(name: &str) -> Option<u8> {
         "SELFDESTRUCT" => 0xff,
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod log_event_tests {
+    use super::*;
+    use alloy::primitives::U256;
+
+    fn step(op: &'static str, depth: u64, stack: &[U256], words: Option<usize>) -> StructLog {
+        StructLog {
+            pc: 0,
+            op: op.into(),
+            gas: 0,
+            gas_cost: 0,
+            depth,
+            error: None,
+            stack: Some(stack.to_vec()),
+            return_data: None,
+            memory: words.map(|n| vec!["11".repeat(32); n]),
+            memory_size: None,
+            storage: None,
+            refund_counter: None,
+        }
+    }
+
+    #[test]
+    fn event_data_that_the_trace_does_not_hold_is_counted() {
+        let size = U256::from(1u64 << 44);
+        let arguments = [size, U256::ZERO];
+        // The LOG failed: the next step is the caller's.
+        let failed = [
+            step("LOG0", 2, &arguments, Some(1)),
+            step("POP", 1, &[], Some(1)),
+        ];
+        assert_eq!(build_log_event_content(&failed, 0), None);
+        // The trace holds the first 32 bytes of the data.
+        let short = [
+            step("LOG0", 1, &arguments, Some(1)),
+            step("STOP", 1, &[], Some(1)),
+        ];
+        let missing = (1u64 << 44) - 32;
+        assert_eq!(
+            build_log_event_content(&short, 0).unwrap(),
+            format!("0x{} ({missing} bytes not available)", "11".repeat(32))
+        );
+        // Without recorded memory the data is unknown, not absent.
+        let blind = [
+            step("LOG0", 1, &[U256::from(3), U256::ZERO], None),
+            step("STOP", 1, &[], None),
+        ];
+        assert_eq!(
+            build_log_event_content(&blind, 0).unwrap(),
+            "0x (3 bytes not available)"
+        );
+    }
 }

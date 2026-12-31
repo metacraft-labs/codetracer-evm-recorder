@@ -54,7 +54,7 @@ fn compile_contract(sol_path: &str) -> (serde_json::Value, String) {
     let output = Command::new("solc")
         .args([
             "--combined-json",
-            "abi,bin,bin-runtime,srcmap-runtime,storage-layout,ast",
+            "abi,bin,bin-runtime,srcmap-runtime,storage-layout,ast,metadata",
             "--no-cbor-metadata",
             sol_path,
         ])
@@ -77,7 +77,7 @@ fn compile_contract_abs(sol_path: &str) -> (serde_json::Value, String) {
     let output = Command::new("solc")
         .args([
             "--combined-json",
-            "abi,bin,bin-runtime,srcmap-runtime,storage-layout,ast",
+            "abi,bin,bin-runtime,srcmap-runtime,storage-layout,ast,metadata",
             "--no-cbor-metadata",
             sol_path,
         ])
@@ -284,7 +284,11 @@ async fn test_flowtest_vars() {
     assert!(has_anvil(), "anvil required");
 
     let (compiled, raw_json) = compile_contract("contracts/FlowTest.sol");
-    let ast = SolidityAst::from_combined_json(&raw_json).unwrap();
+    let ast = SolidityAst::from_combined_json(
+        &raw_json,
+        codetracer_evm_recorder::locals::CompilerSettings::InMetadata,
+    )
+    .unwrap();
 
     // Verify AST has compute() with locals a, b, result.
     let compute_fn = ast
@@ -367,7 +371,11 @@ async fn test_solidity_flow_test_vars() {
     }
 
     let (compiled, raw_json) = compile_contract_abs(sol_source_path.to_str().unwrap());
-    let ast = SolidityAst::from_combined_json(&raw_json).unwrap();
+    let ast = SolidityAst::from_combined_json(
+        &raw_json,
+        codetracer_evm_recorder::locals::CompilerSettings::InMetadata,
+    )
+    .unwrap();
 
     // Verify the AST parsed run() with 5 locals.
     let run_fn = ast
@@ -454,7 +462,11 @@ async fn test_control_flow_branching() {
     assert!(has_anvil(), "anvil required");
 
     let (compiled, raw_json) = compile_contract("contracts/ControlFlowTest.sol");
-    let ast = SolidityAst::from_combined_json(&raw_json).unwrap();
+    let ast = SolidityAst::from_combined_json(
+        &raw_json,
+        codetracer_evm_recorder::locals::CompilerSettings::InMetadata,
+    )
+    .unwrap();
 
     let branching_fn = ast
         .functions
@@ -521,7 +533,11 @@ async fn test_control_flow_looping() {
     assert!(has_anvil(), "anvil required");
 
     let (compiled, raw_json) = compile_contract("contracts/ControlFlowTest.sol");
-    let ast = SolidityAst::from_combined_json(&raw_json).unwrap();
+    let ast = SolidityAst::from_combined_json(
+        &raw_json,
+        codetracer_evm_recorder::locals::CompilerSettings::InMetadata,
+    )
+    .unwrap();
 
     let looping_fn = ast
         .functions
@@ -580,7 +596,11 @@ async fn test_control_flow_nested_calls() {
     assert!(has_anvil(), "anvil required");
 
     let (compiled, raw_json) = compile_contract("contracts/ControlFlowTest.sol");
-    let ast = SolidityAst::from_combined_json(&raw_json).unwrap();
+    let ast = SolidityAst::from_combined_json(
+        &raw_json,
+        codetracer_evm_recorder::locals::CompilerSettings::InMetadata,
+    )
+    .unwrap();
 
     let nested_fn = ast
         .functions
@@ -644,7 +664,11 @@ async fn test_mapping_storage_patterns() {
     assert!(has_anvil(), "anvil required");
 
     let (compiled, raw_json) = compile_contract("contracts/MappingTest.sol");
-    let ast = SolidityAst::from_combined_json(&raw_json).unwrap();
+    let ast = SolidityAst::from_combined_json(
+        &raw_json,
+        codetracer_evm_recorder::locals::CompilerSettings::InMetadata,
+    )
+    .unwrap();
     let arts = ContractArtifacts::from_compiled(&compiled, ":MappingTest");
 
     let source_path =
@@ -697,7 +721,11 @@ async fn test_mapping_struct_storage() {
     assert!(has_anvil(), "anvil required");
 
     let (compiled, raw_json) = compile_contract("contracts/MappingTest.sol");
-    let ast = SolidityAst::from_combined_json(&raw_json).unwrap();
+    let ast = SolidityAst::from_combined_json(
+        &raw_json,
+        codetracer_evm_recorder::locals::CompilerSettings::InMetadata,
+    )
+    .unwrap();
     let arts = ContractArtifacts::from_compiled(&compiled, ":MappingTest");
 
     let source_path =
@@ -752,7 +780,11 @@ async fn test_mapping_struct_storage() {
 /// Helper: compile SyntaxTest.sol and parse the AST.
 fn compile_syntax_test() -> (serde_json::Value, String, SolidityAst) {
     let (compiled, raw_json) = compile_contract("contracts/SyntaxTest.sol");
-    let ast = SolidityAst::from_combined_json(&raw_json).unwrap();
+    let ast = SolidityAst::from_combined_json(
+        &raw_json,
+        codetracer_evm_recorder::locals::CompilerSettings::InMetadata,
+    )
+    .unwrap();
     (compiled, raw_json, ast)
 }
 

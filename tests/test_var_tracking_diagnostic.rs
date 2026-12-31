@@ -14,7 +14,7 @@ fn compile_contract_with_ast() -> (serde_json::Value, String) {
     let output = Command::new("solc")
         .args([
             "--combined-json",
-            "abi,bin,bin-runtime,srcmap-runtime,storage-layout,ast",
+            "abi,bin,bin-runtime,srcmap-runtime,storage-layout,ast,metadata",
             "--no-cbor-metadata",
             "contracts/FlowTest.sol",
         ])
@@ -155,7 +155,11 @@ async fn test_var_tracking_diagnostic() {
     let (compiled, raw_json) = compile_contract_with_ast();
 
     // Parse AST
-    let ast = SolidityAst::from_combined_json(&raw_json).unwrap();
+    let ast = SolidityAst::from_combined_json(
+        &raw_json,
+        codetracer_evm_recorder::locals::CompilerSettings::InMetadata,
+    )
+    .unwrap();
     eprintln!("\n=== AST Functions ===");
     for f in &ast.functions {
         eprintln!(

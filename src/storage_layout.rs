@@ -75,6 +75,53 @@ impl StorageLayout {
         serde_json::from_str(json)
     }
 
+    /// Name variables of one name by their contracts, as in `Base.total`.
+    /// Private variables of a contract and its bases may share a name.
+    ///
+    /// `sources` are the sources of solc's output, with their ASTs. A variable
+    /// that they don't name keeps its name and gets its slot added.
+    pub fn qualify_equal_names(&mut self, sources: &serde_json::Value) {
+        let mut count: HashMap<String, usize> = HashMap::new();
+        for entry in &self.storage {
+            *count.entry(entry.label.clone()).or_default() += 1;
+        }
+        if count.values().all(|n| *n == 1) {
+            return;
+        }
+        let mut contracts: HashMap<u64, String> = HashMap::new();
+        for source in sources.as_object().into_iter().flatten() {
+            let ast = source.1.get("AST").or_else(|| source.1.get("ast"));
+            for contract in ast
+                .and_then(|a| a["nodes"].as_array())
+                .into_iter()
+                .flatten()
+                .filter(|n| n["nodeType"] == "ContractDefinition")
+            {
+                for member in contract["nodes"].as_array().into_iter().flatten() {
+                    if let (Some(id), Some(name)) =
+                        (member["id"].as_u64(), contract["name"].as_str())
+                    {
+                        contracts.insert(id, name.to_string());
+                    }
+                }
+            }
+        }
+        let mut taken = std::collections::HashSet::new();
+        for entry in &mut self.storage {
+            if count[&entry.label] == 1 {
+                continue;
+            }
+            let contract = entry.ast_id.and_then(|id| contracts.get(&id));
+            if let Some(contract) = contract {
+                entry.label = format!("{contract}.{}", entry.label);
+            }
+            // Contracts of different files can share a name too.
+            if contract.is_none() || !taken.insert(entry.label.clone()) {
+                entry.label = format!("{} (slot {}+{})", entry.label, entry.slot, entry.offset);
+            }
+        }
+    }
+
     /// Look up a storage entry by variable name.
     pub fn find_by_label(&self, label: &str) -> Option<&StorageEntry> {
         self.storage.iter().find(|e| e.label == label)
