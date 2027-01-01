@@ -121,6 +121,7 @@ jobs:
           # hook factory (through its metacraft-github-actions input), built
           # against the siblings it locks. The step below asserts it.
           gh-token: ${{ github.token }}
+          repositories: codetracer-evm-recorder
           substituters: ${{ vars.SUBSTITUTERS }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           attic-token: ${{ github.event_name != 'pull_request' && (secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN) || secrets.ATTIC_PULL_TOKEN }}
@@ -348,6 +349,7 @@ jobs:
           consumer-directory: ${{ matrix.os != 'windows' && format('{0}/codetracer-evm-recorder', env.EVM_CI_NAMESPACE) || '.' }}
           workspace-directory: ${{ matrix.os != 'windows' && env.EVM_CI_NAMESPACE || '.' }}
           gh-token: ${{ github.token }}
+          repositories: codetracer-evm-recorder
 
       - name: Assert the pinned engine and helper identity
         if: matrix.os != 'windows'

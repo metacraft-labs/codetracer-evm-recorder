@@ -96,6 +96,7 @@ jobs:
           # Its own token again. The one step that reads private repositories,
           # "Build codetracer", gets its own short-lived token.
           gh-token: ${{ github.token }}
+          repositories: codetracer-evm-recorder
           substituters: ${{ vars.SUBSTITUTERS }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           attic-token: ${{ github.event_name != 'pull_request' && (secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN) || secrets.ATTIC_PULL_TOKEN }}
